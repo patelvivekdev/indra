@@ -1,0 +1,407 @@
+namespace indra_tiny
+
+// Line cropping, darkness detection, width batching, and CTC recognition matching
+// indra_ocr.rec_preproc, indra_ocr.ctc, and indra_ocr.pipeline.
+
+pub const REC_PAD_Y: f64 = 0.2
+pub const REC_PAD_X: f64 = 0.3
+pub const REC_WIDTH_MULT: u64 = 8
+pub const REC_MIN_BATCH_WIDTH: u64 = 32
+pub const REC_MIN_CONF: f32 = 0.5f32
+pub const REC_MAX_WIDTH: u64 = 4096
+
+// Exact histogram percentiles (0.02, 0.5, 0.98) of uint8 pixels matching rec_preproc._percentiles
+@overflow(wrap)
+priv fn percentiles_u8(hist: [u64], n: u64) -> (f64, f64, f64) {
+    let cum = Vec.filled(256, 0u64)
+    let acc: u64 = 0
+    for b in 0..256u64 {
+        acc += hist[b]
+        cum[b] = acc
+    }
+    let qs: [f64; 3] = [0.02, 0.5, 0.98]
+    let res: [f64; 3] = [0.0, 0.0, 0.0]
+    for qi in 0..3u64 {
+        let x = qs[qi] * (n - 1).to_f64()
+        let i = std.f64.floor(x).to_u64()
+        let g = x - i.to_f64()
+        let lo: u64 = 0
+        while lo < 255 && cum[lo] <= i { lo += 1 }
+        let i1 = std.num.min(i + 1, n - 1)
+        let hi: u64 = lo
+        while hi < 255 && cum[hi] <= i1 { hi += 1 }
+        let d = hi.to_f64() - lo.to_f64()
+        res[qi] = if g >= 0.5 { hi.to_f64() - d * (1.0 - g) } else { lo.to_f64() + d * g }
+    }
+    (res[0], res[1], res[2])
+}
+
+@overflow(wrap)
+pub fn is_dark_line(gray: GrayImage, box4: Box4) -> bool {
+    let y0 = std.num.max(0i64, std.f32.floor(box4.y0).to_i64()).to_u64()
+    let y1 = std.num.min(gray.h, (std.f32.floor(box4.y1).to_i64() + 1).to_u64())
+    let x0 = std.num.max(0i64, std.f32.floor(box4.x0).to_i64()).to_u64()
+    let x1 = std.num.min(gray.w, (std.f32.floor(box4.x1).to_i64() + 1).to_u64())
+    if y1 <= y0 || x1 <= x0 { return false }
+    let hist = Vec.filled(256, 0u64)
+    let n: u64 = 0
+    for y in y0..y1 {
+        let row = y * gray.w
+        for x in x0..x1 {
+            hist[gray.data[row + x].to_u64()] += 1
+            n += 1
+        }
+    }
+    if n == 0 { return false }
+    let (lo, med, hi) = percentiles_u8(hist, n)
+    (hi - med) > 2.0 * (med - lo) + 8.0
+}
+
+pub struct LineCrop {
+    pub h: u64
+    pub w: u64
+    pub ink: Vec<f32>
+}
+
+pub fn crop_line(gray: GrayImage, box4: Box4, base_height: u64, window: u64, dark: bool) -> LineCrop {
+    let pad_y = (window.to_f64() * (1.0 + 2.0 * REC_PAD_Y) - 1.0) * 0.5
+    let height = base_height * window
+    let h = std.f64.max(1.0, (box4.y1 - box4.y0).to_f64())
+    let fx0 = box4.x0.to_f64() - REC_PAD_X * h
+    let fx1 = box4.x1.to_f64() + REC_PAD_X * h
+    let fy0 = box4.y0.to_f64() - pad_y * h
+    let fy1 = box4.y1.to_f64() + pad_y * h
+    let ix0 = std.f64.floor(fx0).to_i64()
+    let iy0 = std.f64.floor(fy0).to_i64()
+    let ix1 = std.f64.ceil(fx1).to_i64()
+    let iy1 = std.f64.ceil(fy1).to_i64()
+    let cw = std.num.max(1i64, ix1 - ix0).to_u64()
+    let ch = std.num.max(1i64, iy1 - iy0).to_u64()
+    let fill: u8 = if dark { 0u8 } else { 255u8 }
+    let crop_data = Vec.filled(ch * cw, fill)
+
+    let sx0 = std.num.max(0i64, ix0)
+    let sy0 = std.num.max(0i64, iy0)
+    let sx1 = std.num.min(gray.w.to_i64(), ix1)
+    let sy1 = std.num.min(gray.h.to_i64(), iy1)
+    if sx1 > sx0 && sy1 > sy0 {
+        for sy in sy0..sy1 {
+            let dy = (sy - iy0).to_u64()
+            let drow = dy * cw
+            let srow = sy.to_u64() * gray.w
+            for sx in sx0..sx1 {
+                crop_data[drow + (sx - ix0).to_u64()] = gray.data[srow + sx.to_u64()]
+            }
+        }
+    }
+    let crop_img = GrayImage { h: ch, w: cw, data: crop_data }
+    let raw_w = std.f64.round(cw.to_f64() * height.to_f64() / ch.to_f64()).to_u64()
+    let out_w = std.num.max(REC_WIDTH_MULT, std.num.min(REC_MAX_WIDTH, raw_w))
+    let resized = resize_gray(crop_img, out_w, height, ch > height)
+    let n = height * out_w
+    let ink = Vec.with_capacity<f32>(n)
+    let inv = 1.0f32 / 255.0f32
+    if dark {
+        for i in 0..n { ink.push(resized.data[i].to_f32() * inv) }
+    } else {
+        for i in 0..n { ink.push(1.0f32 - resized.data[i].to_f32() * inv) }
+    }
+    LineCrop { h: height, w: out_w, ink }
+}
+
+// Compute width of the base (window=1) crop matching rec_preproc.crop_line
+priv fn line_crop_width(box4: Box4, base_height: u64) -> u64 {
+    let h = std.f64.max(1.0, (box4.y1 - box4.y0).to_f64())
+    let ix0 = std.f64.floor(box4.x0.to_f64() - REC_PAD_X * h).to_i64()
+    let ix1 = std.f64.ceil(box4.x1.to_f64() + REC_PAD_X * h).to_i64()
+    let iy0 = std.f64.floor(box4.y0.to_f64() - REC_PAD_Y * h).to_i64()
+    let iy1 = std.f64.ceil(box4.y1.to_f64() + REC_PAD_Y * h).to_i64()
+    let cw = std.num.max(1i64, ix1 - ix0).to_u64()
+    let ch = std.num.max(1i64, iy1 - iy0).to_u64()
+    let raw_w = std.f64.round(cw.to_f64() * base_height.to_f64() / ch.to_f64()).to_u64()
+    std.num.max(REC_WIDTH_MULT, std.num.min(REC_MAX_WIDTH, raw_w))
+}
+
+pub fn width_batches(widths: [u64], max_batch: u64, max_ratio: f64, min_width: u64, max_area: u64) -> Vec<Vec<u64>> {
+    let n = widths.len()
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b =>
+        let wa = widths[a]
+        let wb = widths[b]
+        if wa < wb { .Less } else if wa > wb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let batches: Vec<Vec<u64>> = []
+    for idx in order {
+        let wi = std.num.max(widths[idx], min_width)
+        let append_ok = false
+        if batches.len() > 0 {
+            let last_b = batches[batches.len() - 1]
+            let w0 = std.num.max(widths[last_b[0]], min_width)
+            if last_b.len() < max_batch
+                && wi.to_f64() <= max_ratio * w0.to_f64()
+                && (last_b.len() + 1) * wi <= max_area
+            {
+                append_ok = true
+            }
+        }
+        if append_ok {
+            batches[batches.len() - 1].push(idx)
+        } else {
+            batches.push([idx])
+        }
+    }
+    batches
+}
+
+@overflow(wrap)
+priv fn peak_prob_of_row(logits: [f32], off: u64, vocab_n: u64) -> f32 {
+    let mx = logits[off]
+    let j: u64 = 0
+    if vocab_n >= 8 {
+        let vmx = std.simd.f32x8.load_slice(logits, off)
+        j = 8
+        while j + 8 <= vocab_n {
+            vmx = std.simd.f32x8.max(vmx, std.simd.f32x8.load_slice(logits, off + j))
+            j += 8
+        }
+        mx = std.simd.f32x8.reduce_max(vmx)
+    }
+    while j < vocab_n {
+        if logits[off + j] > mx { mx = logits[off + j] }
+        j += 1
+    }
+    let vmx = std.simd.f32x8.splat(mx)
+    let vsum = std.simd.f32x8.splat(0.0f32)
+    let k: u64 = 0
+    while k + 8 <= vocab_n {
+        let e = indra_onnx.exp_vec8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(logits, off + k), vmx))
+        vsum = std.simd.f32x8.add(vsum, e)
+        k += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(vsum)
+    while k < vocab_n {
+        sum += std.f32.exp(logits[off + k] - mx)
+        k += 1
+    }
+    1.0f32 / sum
+}
+
+// Softmax confidence for every timestep of one [C, T] classifier plane.
+// Two contiguous passes keep the class rows sequential and vectorize across T.
+@overflow(wrap)
+priv fn conf_bct_batch(logits: [f32], base: u64, classes: u64, tlen: u64, pad: f32, pad_n: u64, mut out: [f32]) {
+    let mx = Vec.filled(tlen, pad)
+    copy_f32_row(logits, base, mut mx, 0, tlen)
+    for c in 1..classes {
+        let src = base + c * tlen
+        let t: u64 = 0
+        while t + 8 <= tlen {
+            let v = std.simd.f32x8.load_slice(logits, src + t)
+            let m = std.simd.f32x8.max(v, std.simd.f32x8.load_slice(mx, t))
+            std.simd.f32x8.store_slice(m, mut mx, t)
+            t += 8
+        }
+        while t < tlen {
+            if logits[src + t] > mx[t] { mx[t] = logits[src + t] }
+            t += 1
+        }
+    }
+    for t in 0..tlen {
+        if pad > mx[t] { mx[t] = pad }
+    }
+    let sum = Vec.filled(tlen, 0.0f32)
+    for c in 0..classes {
+        let src = base + c * tlen
+        let t: u64 = 0
+        while t + 8 <= tlen {
+            let e = indra_onnx.exp_vec8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(logits, src + t), std.simd.f32x8.load_slice(mx, t)))
+            let s = std.simd.f32x8.add(std.simd.f32x8.load_slice(sum, t), e)
+            std.simd.f32x8.store_slice(s, mut sum, t)
+            t += 8
+        }
+        while t < tlen {
+            sum[t] += std.f32.exp(logits[src + t] - mx[t])
+            t += 1
+        }
+    }
+    if pad_n > 0 {
+        let t: u64 = 0
+        while t < tlen {
+            sum[t] += pad_n.to_f32() * std.f32.exp(pad - mx[t])
+            t += 1
+        }
+    }
+    for t in 0..tlen { out[t] = 1.0f32 / sum[t] }
+}
+
+priv fn pack_rec_line(ink: [f32], cw: u64, crop_h: u64, wm: u64, mut dst: [f32]) {
+    for y in 0..crop_h {
+        let so = y * cw
+        let d = y * wm
+        let x: u64 = 0
+        while x + 8 <= cw {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(ink, so + x), mut dst, d + x)
+            x += 8
+        }
+        while x < cw {
+            dst[d + x] = ink[so + x]
+            x += 1
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn copy_f32_row(src: [f32], so: u64, mut dst: [f32], doff: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(src, so + i), mut dst, doff + i)
+        i += 8
+    }
+    while i < n {
+        dst[doff + i] = src[so + i]
+        i += 1
+    }
+}
+
+pub fn recognize_lines(
+    rec_sess: indra_onnx.Session,
+    vocab: Vocab,
+    gray: GrayImage,
+    boxes: [DetBox],
+    base_height: u64,
+    window: u64,
+    threads: u64
+) -> Vec<RecLine> needs { std.tasks.Tasks } fails { Error } {
+    let n_lines = boxes.len()
+    let out = Vec.with_capacity<RecLine>(n_lines)
+    for _ in 0..n_lines { out.push(RecLine { text: "", conf: 0.0f32, toks: [] }) }
+    if n_lines == 0 { return out }
+
+    // Precompute base widths (for batching & character x-coordinate mapping) and tall crops
+    let base_widths = Vec.with_capacity<u64>(n_lines)
+    for i in 0..n_lines {
+        let b4 = Box4 { x0: boxes[i].x0, y0: boxes[i].y0, x1: boxes[i].x1, y1: boxes[i].y1 }
+        base_widths.push(line_crop_width(b4, base_height))
+    }
+    let crops = Vec.with_capacity<LineCrop>(n_lines)
+    for _ in 0..n_lines { crops.push(LineCrop { h: 0, w: 0, ink: [] }) }
+    if threads > 1 && n_lines >= 4 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let cp = std.num.max(1u64, (n_lines + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut crops, cp) { idx, mut part =>
+            let i0 = idx * cp
+            for j in 0..part.len() {
+                let i = i0 + j
+                let b4 = Box4 { x0: boxes[i].x0, y0: boxes[i].y0, x1: boxes[i].x1, y1: boxes[i].y1 }
+                let dark = is_dark_line(gray, b4)
+                part[j] = crop_line(gray, b4, base_height, window, dark)
+            }
+        }
+    } else {
+        for i in 0..n_lines {
+            let b4 = Box4 { x0: boxes[i].x0, y0: boxes[i].y0, x1: boxes[i].x1, y1: boxes[i].y1 }
+            let dark = is_dark_line(gray, b4)
+            crops[i] = crop_line(gray, b4, base_height, window, dark)
+        }
+    }
+
+    let batches = width_batches(base_widths, 64u64, 1.3, 64u64, 64u64 * 640u64)
+    let crop_h = base_height * window
+
+    for batch in batches {
+        let bsz = batch.len()
+        let wm = REC_MIN_BATCH_WIDTH
+        for j in batch {
+            if crops[j].w > wm { wm = crops[j].w }
+        }
+        wm = ((wm + REC_WIDTH_MULT - 1) / REC_WIDTH_MULT) * REC_WIDTH_MULT
+
+        let arr = Vec.filled(bsz * crop_h * wm, 0.0f32)
+        let widths = Vec.with_capacity<i64>(bsz)
+        for k in 0..bsz { widths.push(crops[batch[k]].w.to_i64()) }
+        let line_n = crop_h * wm
+        if threads > 1 && bsz >= 4 {
+            std.tasks.par_for_chunks_mut(mut arr, line_n) { idx, mut part =>
+                let ci = batch[idx]
+                pack_rec_line(crops[ci].ink.view_of(), crops[ci].w, crop_h, wm, mut part)
+            }
+        } else {
+            for k in 0..bsz {
+                let ci = batch[k]
+                pack_rec_line(crops[ci].ink.view_of(), crops[ci].w, crop_h, wm, mut arr.items.slice_mut(k * line_n, (k + 1) * line_n))
+            }
+        }
+
+        let x_t = indra_onnx.Tensor { dtype: .Float32, dims: [bsz, 1, crop_h, wm], f: arr, i: [] }
+        let w_t = indra_onnx.Tensor { dtype: .Int64, dims: [bsz], f: [], i: widths }
+        let feeds: Map<str, indra_onnx.Tensor> = Map.new()
+        feeds.insert("x", move x_t)
+        feeds.insert("widths", move w_t)
+
+        let res = try {
+            rec_sess.run(move feeds, threads)?
+        } catch {
+            indra_onnx.Error { message } => { fail err("rec.onnx failed: ${message}") }
+        }
+        // res: [ids [B, T], lengths [B], logits [B, T, V] or classifier [B, C, T]]
+        // Indexing borrows. Binding a Tensor local would clone the logits.
+        let t_max = res[0].dims[1]
+        let bct = res[2].dims.len() == 3 && res[2].dims[2] != 1698
+        let vocab_n = if bct { 1698u64 } else { res[2].dims[2] }
+        let classes = if bct { res[2].dims[1] } else { vocab_n }
+        let logit_t = if bct { res[2].dims[2] } else { t_max }
+        let stride = wm.to_f64() / std.num.max(1u64, t_max).to_f64()
+        let conf_all = if bct { Vec.filled(bsz * logit_t, 0.0f32) } else { [] }
+        if bct {
+            if threads > 1 && bsz >= 4 {
+                std.tasks.par_for_chunks_mut(mut conf_all, logit_t) { idx, mut part =>
+                    conf_bct_batch(res[2].f.view_of(), idx * classes * logit_t, classes, logit_t, -10000.0f32, vocab_n - classes, mut part)
+                }
+            } else {
+                for b in 0..bsz {
+                    conf_bct_batch(res[2].f.view_of(), b * classes * logit_t, classes, logit_t, -10000.0f32, vocab_n - classes, mut conf_all.items.slice_mut(b * logit_t, (b + 1) * logit_t))
+                }
+            }
+        }
+        for k in 0..bsz {
+            let j = batch[k]
+            let seq_len = res[1].i.view_of()[k].to_u64()
+            let id_base = k * t_max
+            let log_base = if bct { k * classes * logit_t } else { k * t_max * vocab_n }
+            let b = boxes[j]
+            let h = std.f64.max(1.0, (b.y1 - b.y0).to_f64())
+            let ix0 = std.f64.floor(b.x0.to_f64() - REC_PAD_X * h)
+            let cw = std.f64.ceil(b.x1.to_f64() + REC_PAD_X * h) - ix0
+            let f_scale = cw / base_widths[j].to_f64()
+            let kept_ids = Vec.with_capacity<i64>(seq_len)
+            let toks = Vec.with_capacity<Tok>(seq_len)
+            let sum_p: f64 = 0.0
+            let prev: i64 = -1
+            for t in 0..seq_len {
+                let id = res[0].i.view_of()[id_base + t]
+                let is_keep = id != 0 && (t == 0 || id != prev)
+                prev = id
+                if is_keep {
+                    let p = if bct {
+                        conf_all[k * logit_t + t]
+                    } else {
+                        peak_prob_of_row(res[2].f.view_of(), log_base + t * vocab_n, vocab_n)
+                    }
+                    sum_p += p.to_f64()
+                    kept_ids.push(id)
+                    let px = (ix0 + (t.to_f64() + 0.5) * stride * f_scale).to_f32()
+                    toks.push(Tok { id, x: px })
+                }
+            }
+            let conf = if kept_ids.len() > 0 { (sum_p / kept_ids.len().to_f64()).to_f32() } else { 0.0f32 }
+            if conf >= REC_MIN_CONF {
+                let txt = vocab.decode(kept_ids)
+                out[j] = RecLine { text: txt, conf, toks }
+            } else {
+                out[j] = RecLine { text: "", conf, toks: [] }
+            }
+        }
+    }
+    out
+}

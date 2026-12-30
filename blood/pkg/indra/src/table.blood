@@ -1,0 +1,1384 @@
+namespace indra_tiny
+
+// Table structure recognition (tsr_split.onnx + tsr_rel.onnx) and false-table
+// verification (table_verify.json) matching indra_ocr.table_rel and table_verify.
+
+pub const N_FEAT_BASE: u64 = 33
+pub const N_SPLIT: u64 = 8
+pub const N_FEAT_TOTAL: u64 = 41
+pub const SAME_CELL: u64 = 0
+pub const SAME_ROW: u64 = 1
+pub const SAME_COL: u64 = 2
+pub const TAG_HEAD: u64 = 0
+pub const TAG_OUT: u64 = 1
+
+pub const SPLIT_TEXT_PX: f64 = 12.0
+pub const SPLIT_MAX_SIDE: f64 = 1024.0
+pub const SPLIT_PAD_TO: u64 = 32
+pub const SPLIT_STRIDE: u64 = 2
+
+pub struct TableWord {
+    pub box4: Box4
+    pub text: str
+    pub line: u64
+    pub pos: u64
+    pub n_in_line: u64
+}
+
+pub fn words_of(boxes: [Box4], toks_list: [Vec<Tok>], vocab: Vocab) -> Vec<TableWord> {
+    let out: Vec<TableWord> = []
+    for li in 0..boxes.len() {
+        let b = boxes[li]
+        let toks = toks_list[li]
+        let h = std.f32.max(1.0f32, b.y1 - b.y0)
+        let runs: Vec<Vec<Tok>> = []
+        let cur: Vec<Tok> = []
+        for tk in toks {
+            if vocab.is_space(tk.id) {
+                if !cur.is_empty() {
+                    runs.push(move cur)
+                    cur = []
+                }
+            } else {
+                cur.push(tk)
+            }
+        }
+        if !cur.is_empty() { runs.push(move cur) }
+
+        let ws: Vec<TableWord> = []
+        for w in move runs {
+            let text = vocab.decode_toks(w).trim()
+            if text.is_empty() { continue }
+            let mnx: f32 = 1e30f32
+            let mxx: f32 = -1e30f32
+            for t in w {
+                if t.x < mnx { mnx = t.x }
+                if t.x > mxx { mxx = t.x }
+            }
+            let x0 = std.f32.max(b.x0, mnx - 0.35f32 * h)
+            let x1 = std.f32.min(b.x1, mxx + 0.35f32 * h)
+            if x1 <= x0 {
+                x0 = mnx - 0.3f32 * h
+                x1 = mxx + 0.3f32 * h
+            }
+            ws.push(TableWord {
+                box4: Box4 { x0, y0: b.y0, x1, y1: b.y1 }
+                text
+                line: li
+                pos: 0
+                n_in_line: 0
+            })
+        }
+        let nw = ws.len()
+        for k in 0..nw {
+            ws[k].pos = k
+            ws[k].n_in_line = nw
+            out.push(TableWord {
+                box4: ws[k].box4
+                text: ws[k].text.clone()
+                line: ws[k].line
+                pos: k
+                n_in_line: nw
+            })
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn find_rule(ink: [u8], rh: u64, rw: u64, ox: i64, oy: i64, x0: f32, x1: f32, y0: f32, y1: f32) -> Option<(f32, f32)> {
+    let r0 = std.num.max(0i64, std.f32.floor(y0).to_i64() - oy).to_u64()
+    let r1 = std.num.min(rh.to_i64(), std.f32.ceil(y1).to_i64() - oy).to_u64()
+    let c0 = std.num.max(0i64, std.f32.floor(x0).to_i64() - ox).to_u64()
+    let c1 = std.num.min(rw.to_i64(), std.f32.ceil(x1).to_i64() - ox).to_u64()
+    if r1 <= r0 || c1 < c0 + 2 { return .None }
+    let span = (c1 - c0).to_f32()
+    let best_j: u64 = 0
+    let best_cov: f32 = -1.0f32
+    for r in r0..r1 {
+        let cnt: u64 = 0
+        let base = r * rw
+        for c in c0..c1 { if ink[base + c] != 0 { cnt += 1 } }
+        let cov = cnt.to_f32() / span
+        if cov > best_cov { best_cov = cov; best_j = r }
+    }
+    if best_cov < 0.7f32 { return .None }
+    let b0 = if best_j > 0 { best_j - 1 } else { 0u64 }
+    let b1 = std.num.min(rh, best_j + 2)
+    let mid = (c0 + c1) / 2
+    let mid_on = for r in b0..b1 { if ink[r * rw + mid] != 0 { break true } } else { false }
+    if !mid_on { return .None }
+
+    let left_edge: u64 = 0
+    let c = mid
+    while c > 0 {
+        c -= 1
+        let on = for r in b0..b1 { if ink[r * rw + c] != 0 { break true } } else { false }
+        if !on { left_edge = c + 1; break }
+    }
+    let right_edge = rw
+    for cc in (mid + 1)..rw {
+        let on = for r in b0..b1 { if ink[r * rw + cc] != 0 { break true } } else { false }
+        if !on { right_edge = cc; break }
+    }
+    .Some(((left_edge.to_i64() + ox).to_f32(), (right_edge.to_i64() + ox).to_f32()))
+}
+
+@overflow(wrap)
+priv fn strip_density(ii: [i32], rh: u64, rw: u64, ox: f32, oy: f32, a0: f32, b0: f32, a1: f32, b1: f32) -> f32 {
+    let rwi = rw.to_i64()
+    let rhi = rh.to_i64()
+    let c0 = std.num.clamp(std.f32.floor(a0 - ox).to_i64(), 0, rwi).to_u64()
+    let r0 = std.num.clamp(std.f32.floor(b0 - oy).to_i64(), 0, rhi).to_u64()
+    let c1 = std.num.clamp(std.f32.ceil(a1 - ox).to_i64(), 0, rwi).to_u64()
+    let r1 = std.num.clamp(std.f32.ceil(b1 - oy).to_i64(), 0, rhi).to_u64()
+    if c1 <= c0 || r1 <= r0 { return 0.0f32 }
+    let area = ((c1 - c0) * (r1 - r0)).to_f32()
+    let strd = rw + 1
+    let tot = ii[r1 * strd + c1] - ii[r0 * strd + c1] - ii[r1 * strd + c0] + ii[r0 * strd + c0]
+    tot.to_f32() / area
+}
+
+// [N, 33] float32 word features matching table_rel.word_features
+pub fn word_features(words: [TableWord], gray: GrayImage, bbox: Box4) -> Vec<f32> {
+    let n = words.len()
+    let f = Vec.filled(n * N_FEAT_BASE, 0.0f32)
+    if n == 0 { return f }
+
+    let hs = Vec.with_capacity<f32>(n)
+    let raw_hs = Vec.with_capacity<f32>(n)
+    let max_h: f32 = 1.0f32
+    for w in words {
+        let dh = w.box4.y1 - w.box4.y0
+        raw_hs.push(dh)
+        let hc = std.f32.max(dh, 1.0f32)
+        hs.push(hc)
+        if hc > max_h { max_h = hc }
+    }
+    let hm = median_f32(raw_hs)
+    let hm_safe = if hm > 1e-6f32 { hm } else { 1.0f32 }
+    let tw = std.f32.max(bbox.x1 - bbox.x0, 1.0f32)
+    let th = std.f32.max(bbox.y1 - bbox.y0, 1.0f32)
+
+    // Group word indices by line for neighbor gap calculation
+    let max_line: u64 = 0
+    for w in words { if w.line > max_line { max_line = w.line } }
+    let by_line: Vec<Vec<u64>> = []
+    for _ in 0..(max_line + 1) { by_line.push([]) }
+    for i in 0..n { by_line[words[i].line].push(i) }
+
+    for i in 0..n {
+        let w = words[i]
+        let b = w.box4
+        let off = i * N_FEAT_BASE
+        f[off] = (b.x0 - bbox.x0) / tw
+        f[off + 1] = (b.y0 - bbox.y0) / th
+        f[off + 2] = (b.x1 - bbox.x0) / tw
+        f[off + 3] = (b.y1 - bbox.y0) / th
+        f[off + 4] = (b.x0 - bbox.x0) / hm_safe / 50.0f32
+        f[off + 5] = (b.y0 - bbox.y0) / hm_safe / 50.0f32
+        f[off + 6] = (b.x1 - b.x0) / hm_safe / 20.0f32
+        f[off + 7] = hs[i] / hm_safe
+
+        let ccnt = str_char_count(w.text)
+        let denom = std.num.max(1u64, ccnt).to_f32()
+        f[off + 8] = (std.f64.ln(1.0 + ccnt.to_f64()) / 4.0).to_f32()
+        let nd: u64 = 0
+        let na: u64 = 0
+        let nu: u64 = 0
+        let np: u64 = 0
+        let ns: u64 = 0
+        let has_wide = false
+        for c in w.text.chars() {
+            if is_digit_cp(c) { nd += 1 }
+            if is_alpha_cp(c) { na += 1 }
+            if is_upper_cp(c) { nu += 1 }
+            if is_punct_cp(c) { np += 1 }
+            if is_symbol_cp(c) { ns += 1 }
+            if c > 0x2E7Fu32 { has_wide = true }
+        }
+        f[off + 9] = nd.to_f32() / denom
+        f[off + 10] = na.to_f32() / denom
+        f[off + 11] = nu.to_f32() / denom
+        f[off + 12] = np.to_f32() / denom
+        f[off + 13] = ns.to_f32() / denom
+        f[off + 14] = if ccnt > 0 && is_digit_cp(first_char(w.text)) { 1.0f32 } else { 0.0f32 }
+        f[off + 15] = if w.text.ends_with(":") { 1.0f32 } else { 0.0f32 }
+        let n_den = if w.n_in_line > 1 { (w.n_in_line - 1).to_f32() } else { 1.0f32 }
+        f[off + 16] = w.pos.to_f32() / n_den
+        f[off + 17] = if w.pos == 0 { 1.0f32 } else { 0.0f32 }
+        f[off + 18] = if w.pos + 1 == w.n_in_line { 1.0f32 } else { 0.0f32 }
+        f[off + 25] = if has_wide { 1.0f32 } else { 0.0f32 }
+    }
+
+    for ln in by_line {
+        let m = ln.len()
+        for k in 0..m {
+            let i = ln[k]
+            let h = hs[i]
+            let off = i * N_FEAT_BASE
+            f[off + 19] = if k > 0 { std.f32.min((words[i].box4.x0 - words[ln[k - 1]].box4.x1) / h, 10.0f32) / 10.0f32 } else { 1.0f32 }
+            f[off + 20] = if k + 1 < m { std.f32.min((words[ln[k + 1]].box4.x0 - words[i].box4.x1) / h, 10.0f32) / 10.0f32 } else { 1.0f32 }
+        }
+    }
+
+    // Integral image border strips + horizontal rules
+    let ox_i = std.num.max(0i64, std.f32.floor(bbox.x0 - max_h).to_i64())
+    let oy_i = std.num.max(0i64, std.f32.floor(bbox.y0 - max_h).to_i64())
+    let ex_i = std.num.min(gray.w.to_i64(), std.f32.ceil(bbox.x1 + max_h).to_i64())
+    let ey_i = std.num.min(gray.h.to_i64(), std.f32.ceil(bbox.y1 + max_h).to_i64())
+    if ex_i > ox_i && ey_i > oy_i {
+        let ox = ox_i.to_u64()
+        let oy = oy_i.to_u64()
+        let rw = (ex_i - ox_i).to_u64()
+        let rh = (ey_i - oy_i).to_u64()
+        let ink = Vec.with_capacity<u8>(rh * rw)
+        for y in oy..(oy + rh) {
+            let srow = y * gray.w
+            for x in ox..(ox + rw) {
+                ink.push(if gray.data[srow + x] < 128u8 { 1u8 } else { 0u8 })
+            }
+        }
+        let ii = integral_u8(ink, rh, rw)
+        let oxf = ox_i.to_f32()
+        let oyf = oy_i.to_f32()
+        for i in 0..n {
+            let b = words[i].box4
+            let h = hs[i]
+            let off = i * N_FEAT_BASE
+            f[off + 21] = strip_density(ii, rh, rw, oxf, oyf, b.x0, b.y0 - 0.45f32 * h, b.x1, b.y0 - 0.1f32 * h)
+            f[off + 22] = strip_density(ii, rh, rw, oxf, oyf, b.x0, b.y1 + 0.1f32 * h, b.x1, b.y1 + 0.45f32 * h)
+            f[off + 23] = strip_density(ii, rh, rw, oxf, oyf, b.x0 - 0.5f32 * h, b.y0, b.x0 - 0.1f32 * h, b.y1)
+            f[off + 24] = strip_density(ii, rh, rw, oxf, oyf, b.x1 + 0.1f32 * h, b.y0, b.x1 + 0.5f32 * h, b.y1)
+            f[off + 32] = 1.0f32
+
+            if find_rule(ink, rh, rw, ox_i, oy_i, b.x0, b.x1, b.y1 + 0.05f32 * h, b.y1 + 0.8f32 * h) is .Some((rl, rr)) {
+                f[off + 26] = 1.0f32
+                f[off + 27] = std.f32.min((b.x0 - rl) / tw, 1.0f32)
+                f[off + 28] = std.f32.min((rr - b.x1) / tw, 1.0f32)
+            }
+            if find_rule(ink, rh, rw, ox_i, oy_i, b.x0, b.x1, b.y0 - 0.8f32 * h, b.y0 - 0.05f32 * h) is .Some((rl, rr)) {
+                f[off + 29] = 1.0f32
+                f[off + 30] = std.f32.min((b.x0 - rl) / tw, 1.0f32)
+                f[off + 31] = std.f32.min((rr - b.x1) / tw, 1.0f32)
+            }
+        }
+    }
+    f
+}
+
+pub struct SplitMaps {
+    pub vh: u64
+    pub vw: u64
+    pub pr: Vec<f32>
+    pub pc_t: Vec<f32>  // transposed [vw, vh] for fast _band
+    pub ph: Vec<f32>
+    pub scale: f32
+    pub ox: f32
+    pub oy: f32
+}
+
+pub fn run_split_maps(split_sess: indra_onnx.Session, gray: GrayImage, bbox: Box4, line_h: f32, threads: u64) -> Option<SplitMaps> needs { std.tasks.Tasks } fails { Error } {
+    let m = 1.5f32 * line_h
+    let x0 = std.num.max(0i64, std.f32.floor(bbox.x0 - m).to_i64()).to_u64()
+    let y0 = std.num.max(0i64, std.f32.floor(bbox.y0 - m).to_i64()).to_u64()
+    let x1 = std.num.min(gray.w, std.f32.ceil(bbox.x1 + m).to_u64())
+    let y1 = std.num.min(gray.h, std.f32.ceil(bbox.y1 + m).to_u64())
+    if x1 <= x0 || y1 <= y0 { return .None }
+    let ch = y1 - y0
+    let cw = x1 - x0
+    let s = SPLIT_TEXT_PX / std.f64.max(line_h.to_f64(), 1.0)
+    let long_c = std.num.max(ch, cw).to_f64()
+    if long_c * s > SPLIT_MAX_SIDE { s = SPLIT_MAX_SIDE / long_c }
+    let nh = std.num.max(1u64, std.f64.round(ch.to_f64() * s).to_u64())
+    let nw = std.num.max(1u64, std.f64.round(cw.to_f64() * s).to_u64())
+    if std.num.min(nh, nw) < 16 { return .None }
+
+    let crop_d = Vec.with_capacity<u8>(ch * cw)
+    for y in y0..y1 {
+        let srow = y * gray.w
+        for x in x0..x1 { crop_d.push(gray.data[srow + x]) }
+    }
+    let crop = GrayImage { h: ch, w: cw, data: crop_d }
+    let small = resize_gray(crop, nw, nh, s < 1.0)
+
+    let ph = ((nh + SPLIT_PAD_TO - 1) / SPLIT_PAD_TO) * SPLIT_PAD_TO
+    let pw = ((nw + SPLIT_PAD_TO - 1) / SPLIT_PAD_TO) * SPLIT_PAD_TO
+    let x_buf = Vec.filled(ph * pw, 0.0f32)
+    let inv = 1.0f32 / 255.0f32
+    for y in 0..nh {
+        let srow = y * nw
+        let drow = y * pw
+        for x in 0..nw { x_buf[drow + x] = 1.0f32 - small.data[srow + x].to_f32() * inv }
+    }
+    let feeds: Map<str, indra_onnx.Tensor> = Map.new()
+    feeds.insert("x", indra_onnx.Tensor { dtype: .Float32, dims: [1, 1, ph, pw], f: x_buf, i: [] })
+    let outs = try {
+        split_sess.run(move feeds, threads)?
+    } catch {
+        indra_onnx.Error { message } => { fail err("tsr_split.onnx failed: ${message}") }
+    }
+    let logits = std.mem.replace(mut outs[0], indra_onnx.Tensor.empty())
+    let lh = logits.dims[2]
+    let lw = logits.dims[3]
+    let vh = (nh + SPLIT_STRIDE - 1) / SPLIT_STRIDE
+    let vw = (nw + SPLIT_STRIDE - 1) / SPLIT_STRIDE
+    let plane = lh * lw
+    let pr = Vec.filled(vh * vw, 0.0f32)
+    let pc_t = Vec.filled(vw * vh, 0.0f32)
+    let ph_m = Vec.filled(vh * vw, 0.0f32)
+    let lf = logits.f.view_of()
+    for y in 0..vh {
+        for x in 0..vw {
+            let src = y * lw + x
+            let dst = y * vw + x
+            pr[dst] = 1.0f32 / (1.0f32 + std.f32.exp(-lf[src]))
+            pc_t[x * vh + y] = 1.0f32 / (1.0f32 + std.f32.exp(-lf[plane + src]))
+            ph_m[dst] = 1.0f32 / (1.0f32 + std.f32.exp(-lf[2 * plane + src]))
+        }
+    }
+    .Some(SplitMaps {
+        vh
+        vw
+        pr
+        pc_t
+        ph: ph_m
+        scale: (s / SPLIT_STRIDE.to_f64()).to_f32()
+        ox: x0.to_f32()
+        oy: y0.to_f32()
+    })
+}
+
+priv fn row_prefix_sums(p: [f32], h: u64, w: u64) -> Vec<f32> {
+    let cs = Vec.filled(h * (w + 1), 0.0f32)
+    for r in 0..h {
+        let acc = 0.0f32
+        let sb = r * w
+        let db = r * (w + 1)
+        for c in 0..w {
+            acc += p[sb + c]
+            cs[db + c + 1] = acc
+        }
+    }
+    cs
+}
+
+@overflow(wrap)
+priv fn band_max(cs: [f32], h: u64, w: u64, a: f32, b: f32, lo: f32, hi: f32) -> f32 {
+    let wi = w.to_i64()
+    let hi_i = h.to_i64()
+    let c0 = std.num.clamp(std.f32.floor(lo).to_i64(), 0, wi).to_u64()
+    let c1 = std.num.clamp(std.f32.ceil(hi).to_i64(), 0, wi).to_u64()
+    let c1_min = std.num.min(c0 + 1, w)
+    if c1 < c1_min { c1 = c1_min }
+    if c1 <= c0 { return 0.0f32 }
+    let inv_w = 1.0f32 / (c1 - c0).to_f32()
+    let strd = w + 1
+    let best: f32 = 0.0f32
+    for ki in 0..8u64 {
+        let t = (ki.to_f32() + 0.5f32) / 8.0f32
+        let r = std.f32.floor(a + (b - a) * t).to_i64()
+        if r >= 0 && r < hi_i {
+            let rb = r.to_u64() * strd
+            let v = (cs[rb + c1] - cs[rb + c0]) * inv_w
+            if v > best { best = v }
+        }
+    }
+    best
+}
+
+pub fn split_features(words: [TableWord], maps_opt: Option<SplitMaps>) -> Vec<f32> {
+    let n = words.len()
+    let out = Vec.filled(n * N_SPLIT, 0.0f32)
+    let .Some(m) = maps_opt else { return out }
+    let cs_r = row_prefix_sums(m.pr, m.vh, m.vw)
+    let cs_c = row_prefix_sums(m.pc_t, m.vw, m.vh)
+    let cs_h = row_prefix_sums(m.ph, m.vh, m.vw)
+    for i in 0..n {
+        let b = words[i].box4
+        let x0 = (b.x0 - m.ox) * m.scale
+        let x1 = (b.x1 - m.ox) * m.scale
+        let y0 = (b.y0 - m.oy) * m.scale
+        let y1 = (b.y1 - m.oy) * m.scale
+        let h = std.f32.max(y1 - y0, 1.0f32)
+        let off = i * N_SPLIT
+        out[off] = band_max(cs_r, m.vh, m.vw, y1 - 0.1f32 * h, y1 + 0.8f32 * h, x0, x1)
+        out[off + 1] = band_max(cs_r, m.vh, m.vw, y0 - 0.8f32 * h, y0 + 0.1f32 * h, x0, x1)
+        out[off + 2] = band_max(cs_c, m.vw, m.vh, x0 - 2.0f32 * h, x0 + 0.1f32 * h, y0, y1)
+        out[off + 3] = band_max(cs_c, m.vw, m.vh, x1 - 0.1f32 * h, x1 + 2.0f32 * h, y0, y1)
+        out[off + 4] = band_max(cs_r, m.vh, m.vw, y0 + 0.3f32 * h, y1 - 0.3f32 * h, x0, x1)
+        out[off + 5] = band_max(cs_c, m.vw, m.vh, x0 + 0.2f32 * h, x1 - 0.2f32 * h, y0, y1)
+        out[off + 6] = band_max(cs_h, m.vh, m.vw, y0, y1, x0, x1)
+        out[off + 7] = 1.0f32
+    }
+    out
+}
+
+pub fn norm_boxes_tensor(words: [TableWord]) -> indra_onnx.Tensor {
+    let n = words.len()
+    let out = Vec.filled(n * 4, 0.0f32)
+    if n == 0 { return indra_onnx.Tensor { dtype: .Float32, dims: [1, 0, 4], f: out, i: [] } }
+    let hs = Vec.with_capacity<f32>(n)
+    let ox: f32 = 1e30f32
+    let oy: f32 = 1e30f32
+    for w in words {
+        hs.push(w.box4.y1 - w.box4.y0)
+        if w.box4.x0 < ox { ox = w.box4.x0 }
+        if w.box4.y0 < oy { oy = w.box4.y0 }
+    }
+    let hm = std.f32.max(median_f32(hs), 1.0f32)
+    for i in 0..n {
+        let b = words[i].box4
+        out[i * 4] = (b.x0 - ox) / hm
+        out[i * 4 + 1] = (b.y0 - oy) / hm
+        out[i * 4 + 2] = (b.x1 - ox) / hm
+        out[i * 4 + 3] = (b.y1 - oy) / hm
+    }
+    indra_onnx.Tensor { dtype: .Float32, dims: [1, n, 4], f: out, i: [] }
+}
+
+// CRC32 word hashing matching table_rel.word_ids (lowercase, digits -> '0', non-Latin alpha -> 0)
+pub fn word_ids_tensor(words: [TableWord], n_vocab: u64) -> indra_onnx.Tensor {
+    let n = words.len()
+    let out = Vec.filled(n, 0i64)
+    let buckets = (n_vocab - 1).to_u32()
+    for i in 0..n {
+        let bytes: Vec<u8> = []
+        let non_latin = for c in words[i].text.chars() {
+            let lc = lower_cp(c)
+            if is_digit_cp(lc) {
+                bytes.push(48u8)
+            } else {
+                if is_alpha_cp(lc) && !is_latin_cp(lc) { break true }
+                push_cp(mut bytes, lc)
+            }
+        } else { false }
+        if !non_latin {
+            let h = std.hash.crc32(bytes)
+            out[i] = ((h % buckets) + 1u32).to_i64()
+        }
+    }
+    indra_onnx.Tensor { dtype: .Int64, dims: [1, n], f: [], i: out }
+}
+
+// Sparse connected-component average-linkage clustering matching table_rel._cluster_sparse
+pub fn cluster_sparse(mat: [f32], n: u64) -> Vec<Vec<u64>> {
+    if n == 0 { return [] }
+    let parent = Vec.with_capacity<u32>(n)
+    for i in 0..n { parent.push(i.to_u32()) }
+    for i in 0..n {
+        let row = i * n
+        for j in (i + 1)..n {
+            if mat[row + j] > 0.0f32 {
+                let _ = uf_union_tbl(mut parent, i.to_u32(), j.to_u32())
+            }
+        }
+    }
+    let comps: Vec<Vec<u64>> = []
+    let root_to_comp = Vec.filled(n, -1i64)
+    for i in 0..n {
+        let r = uf_find_tbl(mut parent, i.to_u32()).to_u64()
+        if root_to_comp[r] < 0 {
+            root_to_comp[r] = comps.len().to_i64()
+            comps.push([])
+        }
+        comps[root_to_comp[r].to_u64()].push(i)
+    }
+
+    let out: Vec<Vec<u64>> = []
+    for comp in comps {
+        let m = comp.len()
+        if m <= 2 {
+            out.push(comp.clone())
+        } else {
+            let sub = Vec.with_capacity<f32>(m * m)
+            for a in 0..m {
+                let ra = comp[a] * n
+                for b in 0..m { sub.push(mat[ra + comp[b]]) }
+            }
+            for g in cluster_avg_linkage(sub, m) {
+                let mapped = Vec.with_capacity<u64>(g.len())
+                for k in g { mapped.push(comp[k]) }
+                out.push(move mapped)
+            }
+        }
+    }
+    out
+}
+
+priv fn uf_find_tbl(mut parent: [u32], x: u32) -> u32 {
+    let r = x
+    while parent[r.to_u64()] != r { r = parent[r.to_u64()] }
+    let c = x
+    while parent[c.to_u64()] != r {
+        let nxt = parent[c.to_u64()]
+        parent[c.to_u64()] = r
+        c = nxt
+    }
+    r
+}
+
+priv fn uf_union_tbl(mut parent: [u32], a: u32, b: u32) -> u32 {
+    let ra = uf_find_tbl(mut parent, a)
+    let rb = uf_find_tbl(mut parent, b)
+    if ra == rb { return ra }
+    if ra < rb { parent[rb.to_u64()] = ra; ra } else { parent[ra.to_u64()] = rb; rb }
+}
+
+priv fn mean_logit_groups(mat: [f32], n: u64, groups: [Vec<u64>]) -> Vec<f32> {
+    let m = groups.len()
+    let out = Vec.filled(m * m, 0.0f32)
+    for a in 0..m {
+        for b in 0..m {
+            if a == b { continue }
+            let sum: f64 = 0.0
+            for i in groups[a] {
+                let ri = i * n
+                for j in groups[b] { sum += mat[ri + j].to_f64() }
+            }
+            out[a * m + b] = (sum / (groups[a].len() * groups[b].len()).to_f64()).to_f32()
+        }
+    }
+    out
+}
+
+priv fn strip_leader_dots(s: str) -> str {
+    // Strip trailing runs of (\s+[.·…]+)+$
+    let parts = split_ws(s)
+    let end = parts.len()
+    while end > 1 {
+        let p = parts[end - 1]
+        let all_dot = !p.is_empty()
+        for c in p.chars() {
+            if c != 0x2Eu32 && c != 0xB7u32 && c != 0x2026u32 { all_dot = false; break }
+        }
+        if all_dot { end -= 1 } else { break }
+    }
+    if end == parts.len() { return s.clone() }
+    let kept: Vec<str> = []
+    for k in 0..end { kept.push(parts[k].clone()) }
+    let res = std.text.join(kept, " ")
+    if res.is_empty() { s.clone() } else { res }
+}
+
+priv fn cell_words_text(ws: [u64], words: [TableWord]) -> str {
+    let ord = Vec.with_capacity<u64>(ws.len())
+    for i in ws { ord.push(i) }
+    ord.sort_by { a, b =>
+        if words[a].line < words[b].line { .Less }
+        else if words[a].line > words[b].line { .Greater }
+        else if words[a].box4.x0 < words[b].box4.x0 { .Less }
+        else if words[a].box4.x0 > words[b].box4.x0 { .Greater }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let parts: Vec<str> = []
+    for i in ord { parts.push(words[i].text.clone()) }
+    strip_leader_dots(std.text.join(parts, " "))
+}
+
+pub fn read_table_rel(
+    rel_sess: indra_onnx.Session,
+    split_sess_opt: Option<indra_onnx.Session>,
+    gray: GrayImage,
+    blk_boxes: [Box4],
+    blk_toks: [Vec<Tok>],
+    vocab: Vocab,
+    col_spans: str,
+    threads: u64
+) -> Option<str> needs { std.tasks.Tasks } fails { Error } {
+    let words = words_of(blk_boxes, blk_toks, vocab)
+    let n = words.len()
+    if n < 2 { return .None }
+
+    let x0: f32 = 1e30f32
+    let y0: f32 = 1e30f32
+    let x1: f32 = -1e30f32
+    let y1: f32 = -1e30f32
+    let hs = Vec.with_capacity<f32>(n)
+    for w in words {
+        if w.box4.x0 < x0 { x0 = w.box4.x0 }
+        if w.box4.y0 < y0 { y0 = w.box4.y0 }
+        if w.box4.x1 > x1 { x1 = w.box4.x1 }
+        if w.box4.y1 > y1 { y1 = w.box4.y1 }
+        hs.push(w.box4.y1 - w.box4.y0)
+    }
+    let bbox = Box4 { x0, y0, x1, y1 }
+    let base_f = word_features(words, gray, bbox)
+
+    let nf: u64 = if rel_sess.input_specs.len() > 0 && rel_sess.input_specs[0].dims.len() >= 3 && rel_sess.input_specs[0].dims[2] > 0 {
+        rel_sess.input_specs[0].dims[2].to_u64()
+    } else { N_FEAT_TOTAL }
+
+    let feat_f = Vec.filled(n * nf, 0.0f32)
+    let sp_f: Vec<f32> = if nf > N_FEAT_BASE {
+        let maps: Option<SplitMaps> = if split_sess_opt is .Some(ss) {
+            run_split_maps(ss, gray, bbox, median_f32(hs), threads)?
+        } else { .None }
+        split_features(words, maps)
+    } else { [] }
+
+    let copy_base = std.num.min(nf, N_FEAT_BASE)
+    for i in 0..n {
+        for c in 0..copy_base { feat_f[i * nf + c] = base_f[i * N_FEAT_BASE + c] }
+        if nf > N_FEAT_BASE {
+            let extra = std.num.min(nf - N_FEAT_BASE, N_SPLIT)
+            for c in 0..extra { feat_f[i * nf + N_FEAT_BASE + c] = sp_f[i * N_SPLIT + c] }
+        }
+    }
+
+    let feeds: Map<str, indra_onnx.Tensor> = Map.new()
+    feeds.insert("feat", indra_onnx.Tensor { dtype: .Float32, dims: [1, n, nf], f: feat_f, i: [] })
+    feeds.insert("box", norm_boxes_tensor(words))
+    if rel_sess.input_specs.len() >= 3 {
+        let nv_s = rel_sess.meta("n_vocab") ?? "4096"
+        let nv = try { std.num.parse_u64(nv_s)? } catch { std.Malformed { .. } => 4096u64, std.Overflow { .. } => 4096u64 }
+        if nv > 1 {
+            feeds.insert("wid", word_ids_tensor(words, nv))
+        }
+    }
+
+    let outs = try {
+        rel_sess.run(move feeds, threads)?
+    } catch {
+        indra_onnx.Error { message } => { fail err("tsr_rel.onnx failed: ${message}") }
+    }
+    let pair = std.mem.replace(mut outs[0], indra_onnx.Tensor.empty())  // [1, 3, n, n]
+    let tags = std.mem.replace(mut outs[1], indra_onnx.Tensor.empty())  // [1, n, 2]
+
+    // Decode table structure
+    let outside: Vec<u64> = []
+    let keep: Vec<u64> = []
+    for i in 0..n {
+        if tags.f[i * 2 + TAG_OUT] > 0.0f32 { outside.push(i) } else { keep.push(i) }
+    }
+    let nk = keep.len()
+    if nk < 2 { return .None }
+
+    let nn = n * n
+    let cell_sub = Vec.with_capacity<f32>(nk * nk)
+    for a in 0..nk {
+        let ra = keep[a] * n
+        for b in 0..nk { cell_sub.push(pair.f[SAME_CELL * nn + ra + keep[b]]) }
+    }
+    let raw_cells = cluster_sparse(cell_sub, nk)
+    let cells: Vec<Vec<u64>> = []
+    for rc in raw_cells {
+        let mapped = Vec.with_capacity<u64>(rc.len())
+        for k in rc { mapped.push(keep[k]) }
+        cells.push(move mapped)
+    }
+    let m = cells.len()
+    let cb = Vec.with_capacity<Box4>(m)
+    for c in cells {
+        let cx0: f32 = 1e30f32; let cy0: f32 = 1e30f32; let cx1: f32 = -1e30f32; let cy1: f32 = -1e30f32
+        for wi in c {
+            let wb = words[wi].box4
+            if wb.x0 < cx0 { cx0 = wb.x0 }
+            if wb.y0 < cy0 { cy0 = wb.y0 }
+            if wb.x1 > cx1 { cx1 = wb.x1 }
+            if wb.y1 > cy1 { cy1 = wb.y1 }
+        }
+        cb.push(Box4 { x0: cx0, y0: cy0, x1: cx1, y1: cy1 })
+    }
+
+    let ml_row = mean_logit_groups(pair.f[SAME_ROW * nn..(SAME_ROW + 1) * nn], n, cells)
+    let ml_col = mean_logit_groups(pair.f[SAME_COL * nn..(SAME_COL + 1) * nn], n, cells)
+
+    let rows = cluster_sparse(ml_row, m)
+    let cols = cluster_sparse(ml_col, m)
+
+    // Sort rows by median y-center, cols by median x-center
+    let row_y = Vec.with_capacity<f32>(rows.len())
+    for g in rows {
+        let ys = Vec.with_capacity<f32>(g.len())
+        for ci in g { ys.push(0.5f32 * (cb[ci].y0 + cb[ci].y1)) }
+        row_y.push(median_f32(ys))
+    }
+    let r_ord = Vec.with_capacity<u64>(rows.len())
+    for i in 0..rows.len() { r_ord.push(i) }
+    r_ord.sort_by { a, b => if row_y[a] < row_y[b] { .Less } else if row_y[a] > row_y[b] { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let s_rows: Vec<Vec<u64>> = []
+    for k in r_ord { s_rows.push(rows[k].clone()) }
+
+    let col_x = Vec.with_capacity<f32>(cols.len())
+    for g in cols {
+        let xs = Vec.with_capacity<f32>(g.len())
+        for ci in g { xs.push(0.5f32 * (cb[ci].x0 + cb[ci].x1)) }
+        col_x.push(median_f32(xs))
+    }
+    let c_ord = Vec.with_capacity<u64>(cols.len())
+    for i in 0..cols.len() { c_ord.push(i) }
+    c_ord.sort_by { a, b => if col_x[a] < col_x[b] { .Less } else if col_x[a] > col_x[b] { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let s_cols: Vec<Vec<u64>> = []
+    for k in c_ord { s_cols.push(cols[k].clone()) }
+
+    let n_rows = s_rows.len()
+    let n_cols = s_cols.len()
+    if n_rows < 2 && n_cols < 2 { return .None }
+
+    let row_of = Vec.filled(m, 0u64)
+    for r in 0..n_rows { for ci in s_rows[r] { row_of[ci] = r } }
+    let col_of = Vec.filled(m, 0u64)
+    for c in 0..n_cols { for ci in s_cols[c] { col_of[ci] = c } }
+
+    let rband_lo = Vec.with_capacity<f32>(n_rows)
+    let rband_hi = Vec.with_capacity<f32>(n_rows)
+    for g in s_rows {
+        let a = Vec.with_capacity<f32>(g.len()); let b = Vec.with_capacity<f32>(g.len())
+        for ci in g { a.push(cb[ci].y0); b.push(cb[ci].y1) }
+        rband_lo.push(median_f32(a)); rband_hi.push(median_f32(b))
+    }
+    let cband_lo = Vec.with_capacity<f32>(n_cols)
+    let cband_hi = Vec.with_capacity<f32>(n_cols)
+    for g in s_cols {
+        let a = Vec.with_capacity<f32>(g.len()); let b = Vec.with_capacity<f32>(g.len())
+        for ci in g { a.push(cb[ci].x0); b.push(cb[ci].x1) }
+        cband_lo.push(median_f32(a)); cband_hi.push(median_f32(b))
+    }
+
+    let use_rel_c = col_spans == "rel" || col_spans == "rel2"
+    let use_rel_r = col_spans == "rel2"
+
+    let c_r0 = Vec.filled(m, 0u64)
+    let c_r1 = Vec.filled(m, 0u64)
+    let c_c0 = Vec.filled(m, 0u64)
+    let c_c1 = Vec.filled(m, 0u64)
+
+    for ci in 0..m {
+        // Row span
+        let own_r = row_of[ci]
+        if use_rel_r {
+            let pos = Vec.filled(n_rows, false)
+            for r in 0..n_rows {
+                let sum: f64 = 0.0
+                for cj in s_rows[r] { sum += ml_row[ci * m + cj].to_f64() }
+                if sum > 0.0 { pos[r] = true }
+            }
+            pos[own_r] = true
+            let lo = own_r; let hi = own_r
+            while lo > 0 && pos[lo - 1] { lo -= 1 }
+            while hi + 1 < n_rows && pos[hi + 1] { hi += 1 }
+            c_r0[ci] = lo; c_r1[ci] = hi
+        } else {
+            let lo = own_r; let hi = own_r
+            for r in 0..n_rows {
+                let ov = std.f32.min(cb[ci].y1, rband_hi[r]) - std.f32.max(cb[ci].y0, rband_lo[r])
+                if ov > 0.5f32 * (rband_hi[r] - rband_lo[r]) {
+                    if r < lo { lo = r }
+                    if r > hi { hi = r }
+                }
+            }
+            c_r0[ci] = lo; c_r1[ci] = hi
+        }
+        // Col span
+        let own_c = col_of[ci]
+        if use_rel_c {
+            let pos = Vec.filled(n_cols, false)
+            for c in 0..n_cols {
+                let sum: f64 = 0.0
+                for cj in s_cols[c] { sum += ml_col[ci * m + cj].to_f64() }
+                if sum > 0.0 { pos[c] = true }
+            }
+            pos[own_c] = true
+            let lo = own_c; let hi = own_c
+            while lo > 0 && pos[lo - 1] { lo -= 1 }
+            while hi + 1 < n_cols && pos[hi + 1] { hi += 1 }
+            c_c0[ci] = lo; c_c1[ci] = hi
+        } else {
+            let lo = own_c; let hi = own_c
+            for c in 0..n_cols {
+                let ov = std.f32.min(cb[ci].x1, cband_hi[c]) - std.f32.max(cb[ci].x0, cband_lo[c])
+                if ov > 0.5f32 * (cband_hi[c] - cband_lo[c]) {
+                    if c < lo { lo = c }
+                    if c > hi { hi = c }
+                }
+            }
+            c_c0[ci] = lo; c_c1[ci] = hi
+        }
+    }
+
+    // Header rows
+    let head = Vec.filled(n_rows, 0.0f64)
+    for ci in 0..m {
+        let sum: f64 = 0.0
+        for wi in cells[ci] { sum += tags.f[wi * 2 + TAG_HEAD].to_f64() }
+        let mn = sum / cells[ci].len().to_f64()
+        let r0 = c_r0[ci]
+        if mn > head[r0] { head[r0] = mn }
+    }
+    let n_head: u64 = 0
+    while n_head + 1 < n_rows && head[n_head] > 0.0 { n_head += 1 }
+
+    // Centered single-cell body section row spans full table width
+    if n_cols >= 3 {
+        let in_row: Vec<Vec<u64>> = []
+        for _ in 0..n_rows { in_row.push([]) }
+        for ci in 0..m {
+            for r in c_r0[ci]..(c_r1[ci] + 1) { in_row[r].push(ci) }
+        }
+        for r in n_head..n_rows {
+            if in_row[r].len() == 1 {
+                let ci = in_row[r][0]
+                if c_r0[ci] == c_r1[ci] && c_c0[ci] > 0 {
+                    let has_alpha = false
+                    for wi in cells[ci] {
+                        for ch in words[wi].text.chars() { if is_alpha_cp(ch) { has_alpha = true; break } }
+                        if has_alpha { break }
+                    }
+                    if has_alpha { c_c0[ci] = 0; c_c1[ci] = n_cols - 1 }
+                }
+            }
+        }
+    }
+
+    // Render HTML table with occupancy grid
+    let occ = Vec.filled(n_rows * n_cols, -1i64)
+    let anc_r = Vec.filled(m, 0u64)
+    let anc_c = Vec.filled(m, 0u64)
+    let anc_rs = Vec.filled(m, 0u64)
+    let anc_cs = Vec.filled(m, 0u64)
+    let anc_ws: Vec<Vec<u64>> = []
+    for _ in 0..m { anc_ws.push([]) }
+    let anc_active = Vec.filled(m, false)
+
+    for ci in 0..m {
+        let r0 = c_r0[ci]; let r1 = c_r1[ci]; let c0 = c_c0[ci]; let c1 = c_c1[ci]
+        let overlap = false
+        for r in r0..(r1 + 1) {
+            for c in c0..(c1 + 1) {
+                if occ[r * n_cols + c] >= 0 { overlap = true; break }
+            }
+            if overlap { break }
+        }
+        if overlap {
+            r1 = r0; c1 = c0
+            if occ[r0 * n_cols + c0] >= 0 {
+                let k0 = occ[r0 * n_cols + c0].to_u64()
+                for wi in cells[ci] { anc_ws[k0].push(wi) }
+                continue
+            }
+        }
+        for r in r0..(r1 + 1) {
+            for c in c0..(c1 + 1) { occ[r * n_cols + c] = ci.to_i64() }
+        }
+        anc_r[ci] = r0; anc_c[ci] = c0
+        anc_rs[ci] = r1 - r0 + 1; anc_cs[ci] = c1 - c0 + 1
+        anc_ws[ci] = cells[ci].clone()
+        anc_active[ci] = true
+    }
+
+    let slot_anchor = Vec.filled(n_rows * n_cols, -1i64)
+    for ci in 0..m {
+        if anc_active[ci] {
+            slot_anchor[anc_r[ci] * n_cols + anc_c[ci]] = ci.to_i64()
+        }
+    }
+
+    let html = ""
+    if !outside.is_empty() {
+        let pre = cell_words_text(outside, words)
+        if !pre.is_empty() {
+            html.push(pre)
+            html.push("\n\n")
+        }
+    }
+    html.push("<table>")
+    for r in 0..n_rows {
+        let tag = if r < n_head { "th" } else { "td" }
+        html.push("\n<tr>")
+        for c in 0..n_cols {
+            let sa = slot_anchor[r * n_cols + c]
+            if sa >= 0 {
+                let ci = sa.to_u64()
+                let rs = anc_rs[ci]
+                let cs = anc_cs[ci]
+                let esc = html_escape(cell_words_text(anc_ws[ci], words))
+                html.push("<${tag}")
+                if rs > 1 { html.push(" rowspan=\"${rs}\"") }
+                if cs > 1 { html.push(" colspan=\"${cs}\"") }
+                html.push(">${esc}</${tag}>")
+            } else if occ[r * n_cols + c] < 0 {
+                html.push("<${tag}></${tag}>")
+            }
+        }
+        html.push("</tr>")
+    }
+    html.push("\n</table>")
+    .Some(html)
+}
+
+// ---------------------------------------------------------------------------
+// False-table verifier (table_verify.json)
+// ---------------------------------------------------------------------------
+
+pub struct TableVerifier {
+    pub names: Vec<str>
+    pub mean: Vec<f64>
+    pub scale: Vec<f64>
+    pub w: Vec<f64>
+    pub bias: f64
+    pub threshold: f64
+}
+
+priv fn parse_json_str_arr(cur: std.json.Cursor, field: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    try {
+        let arr = cur.field(field)?
+        let i: u64 = 0
+        while true {
+            let el = try { arr.index(i)? } catch { std.json.Bad { .. } => { break } }
+            out.push(el.as_str()?)
+            i += 1
+        }
+    } catch {
+        std.json.Bad { .. } => { fail err("failed to parse string array '${field}' in table_verify.json") }
+    }
+    out
+}
+
+priv fn parse_json_f64_arr(cur: std.json.Cursor, field: str) -> Vec<f64> fails { Error } {
+    let out: Vec<f64> = []
+    try {
+        let arr = cur.field(field)?
+        let i: u64 = 0
+        while true {
+            let el = try { arr.index(i)? } catch { std.json.Bad { .. } => { break } }
+            out.push(el.as_f64()?)
+            i += 1
+        }
+    } catch {
+        std.json.Bad { .. } => { fail err("failed to parse float array '${field}' in table_verify.json") }
+    }
+    out
+}
+
+pub fn TableVerifier.load(path: str) -> TableVerifier needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => { fail err("table_verify.json is not valid UTF-8") }
+        _ => ?
+    }
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes)
+    let names = parse_json_str_arr(cur, "features")?
+    let mean = parse_json_f64_arr(cur, "mean")?
+    let scale = parse_json_f64_arr(cur, "scale")?
+    let w = parse_json_f64_arr(cur, "weights")?
+    let bias: f64 = try { cur.field("bias")?.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+    let threshold: f64 = try { cur.field("threshold")?.as_f64()? } catch { std.json.Bad { .. } => 0.95 }
+    TableVerifier { names, mean, scale, w, bias, threshold }
+}
+
+priv fn html_unescape_basic(s: str) -> str {
+    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#x27;", "'")
+}
+
+// Parse <table><tr><td|th ...>...</td></tr></table> into rows of cell texts
+priv fn parse_html_table(html: str) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let pos: u64 = 0
+    let n = html.len()
+    while pos < n {
+        let tr_s = try { html.find_from("<tr", pos)? } catch { std.NotFound { .. } => { break } }
+        let tr_gt = try { html.find_from(">", tr_s)? } catch { std.NotFound { .. } => { break } }
+        let tr_e = try { html.find_from("</tr>", tr_gt)? } catch { std.NotFound { .. } => { break } }
+        let row_body = html[(tr_gt + 1)..tr_e]
+        let cells: Vec<str> = []
+        let cp: u64 = 0
+        while cp < row_body.len() {
+            let td_s = try { row_body.find_from("<t", cp)? } catch { std.NotFound { .. } => { break } }
+            if td_s + 2 >= row_body.len() { break }
+            let ch2 = row_body.byte(td_s + 2)
+            if ch2 != 100u8 && ch2 != 104u8 { cp = td_s + 2; continue } // 'd' or 'h'
+            let gt = try { row_body.find_from(">", td_s)? } catch { std.NotFound { .. } => { break } }
+            let close_tag = if ch2 == 104u8 { "</th>" } else { "</td>" }
+            let end_c = try { row_body.find_from(close_tag, gt)? } catch { std.NotFound { .. } => { break } }
+            let attr = row_body[(td_s + 3)..gt]
+            let span: u64 = 1
+            let cs_idx = try { attr.find("colspan=\"")? } catch { std.NotFound { .. } => attr.len() }
+            if cs_idx < attr.len() {
+                let d0 = cs_idx + 9
+                let d1 = d0
+                while d1 < attr.len() && is_digit_cp(attr.byte(d1).to_u32()) { d1 += 1 }
+                if d1 > d0 {
+                    span = try { std.num.parse_u64(attr[d0..d1])? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }
+                }
+            }
+            let raw_cell = row_body[(gt + 1)..end_c].clone()
+            let body = html_unescape_basic(raw_cell).trim().clone()
+            cells.push(move body)
+            for _ in 1..span { cells.push("") }
+            cp = end_c + 5
+        }
+        rows.push(move cells)
+        pos = tr_e + 5
+    }
+    rows
+}
+
+priv fn is_num_cell(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() {
+        let ok = is_digit_cp(c) || c == 32u32 || c == 9u32 || c == 0x24u32 || c == 0x20ACu32 || c == 0xA3u32 || c == 0xA5u32
+            || c == 0x25u32 || c == 0x28u32 || c == 0x29u32 || c == 0x2Bu32 || c == 0x2Du32 || c == 0x2013u32
+            || c == 0x2Eu32 || c == 0x2Cu32 || c == 0x3Au32 || c == 0x2Fu32
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn count_math_tokens(s: str) -> u64 {
+    let cnt: u64 = 0
+    for c in s.chars() {
+        if c == 0x24u32 || c == 0x3Du32 || c == 0x2Bu32 || c == 0xD7u32 || c == 0xF7u32 || c == 0xB1u32
+            || c == 0x2211u32 || c == 0x222Bu32 || c == 0x221Au32 || c == 0x221Eu32 || c == 0x2264u32
+            || c == 0x2265u32 || c == 0x2260u32 || c == 0x2248u32 || c == 0x5Eu32 || c == 0x5Fu32
+            || c == 0x7Bu32 || c == 0x7Du32
+        {
+            cnt += 1
+        }
+    }
+    cnt
+}
+
+priv fn ends_with_sent(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    let lc = last_char(t)
+    lc == 0x2Eu32 || lc == 0x21u32 || lc == 0x3Fu32 || lc == 0x3002u32 || lc == 0xFF01u32 || lc == 0xFF1Fu32
+}
+
+priv fn any_run_rows(ink: [u8], h: u64, w: u64, length: u64) -> f64 {
+    if h == 0 || w == 0 { return 0.0 }
+    let a = length / 2
+    let b = length - 1 - a
+    let kept: u64 = 0
+    for r in 0..h {
+        let base = r * w
+        let all_on = for c in 0..w { if ink[base + c] == 0 { break false } } else { true }
+        let ok = all_on
+        if !ok && b + 1 <= w {
+            let lead = for c in 0..(b + 1) { if ink[base + c] == 0 { break false } } else { true }
+            if lead { ok = true }
+        }
+        if !ok && a + 1 <= w {
+            let trail = for c in (w - a - 1)..w { if ink[base + c] == 0 { break false } } else { true }
+            if trail { ok = true }
+        }
+        if !ok && length <= w {
+            let run: u64 = 0
+            for c in 0..w {
+                if ink[base + c] != 0 {
+                    run += 1
+                    if run >= length { ok = true; break }
+                } else {
+                    run = 0
+                }
+            }
+        }
+        if ok { kept += 1 }
+    }
+    kept.to_f64() / h.to_f64()
+}
+
+priv fn compute_ruling(gray: GrayImage, bb: Box4) -> (f64, f64) {
+    let x0 = std.num.max(0i64, std.f32.floor(bb.x0).to_i64() - 4).to_u64()
+    let y0 = std.num.max(0i64, std.f32.floor(bb.y0).to_i64() - 4).to_u64()
+    let x1 = std.num.min(gray.w, std.f32.floor(bb.x1).to_u64() + 4)
+    let y1 = std.num.min(gray.h, std.f32.floor(bb.y1).to_u64() + 4)
+    if x1 <= x0 || y1 <= y0 { return (0.0, 0.0) }
+    let ch = y1 - y0
+    let cw = x1 - x0
+    if ch < 4 || cw < 4 { return (0.0, 0.0) }
+    let hist = Vec.filled(256, 0u64)
+    let total = ch * cw
+    for y in y0..y1 {
+        let srow = y * gray.w
+        for x in x0..x1 { hist[gray.data[srow + x].to_u64()] += 1 }
+    }
+    let (_, med, _) = percentiles_u8(hist, total)
+    let thresh_i = std.num.max(0i64, std.num.min(160i64, med.to_i64() - 30))
+    let thresh = thresh_i.to_u8()
+    let ink = Vec.filled(total, 0u8)
+    let ink_t = Vec.filled(total, 0u8)
+    for y in 0..ch {
+        let srow = (y0 + y) * gray.w
+        for x in 0..cw {
+            let v: u8 = if gray.data[srow + x0 + x] < thresh { 1u8 } else { 0u8 }
+            ink[y * cw + x] = v
+            ink_t[x * ch + y] = v
+        }
+    }
+    let hr = any_run_rows(ink, ch, cw, std.num.max(8u64, cw / 3))
+    let vr = any_run_rows(ink_t, cw, ch, std.num.max(8u64, ch / 3))
+    (hr, vr)
+}
+
+priv fn std_f64(xs: [f64]) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let sum = 0.0
+    for x in xs { sum += x }
+    let mean = sum / xs.len().to_f64()
+    let v = 0.0
+    for x in xs { let d = x - mean; v += d * d }
+    std.f64.sqrt(v / xs.len().to_f64())
+}
+
+priv fn count_distinct_edges(vals: [f64], half_h: f64) -> u64 {
+    if vals.len() == 0 { return 0 }
+    let v = Vec.with_capacity<f64>(vals.len())
+    for x in vals { v.push(x) }
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let cnt: u64 = 1
+    for i in 1..v.len() {
+        if v[i] - v[i - 1] > half_h { cnt += 1 }
+    }
+    cnt
+}
+
+priv fn compute_block_verify_features(
+    blk: [u64],
+    boxes: [Box4],
+    texts: [str],
+    cls_logits: [f32],
+    html_table: str,
+    gray_h: u64,
+    gray_w: u64,
+    n_tables: u64,
+    tsr_flag: f64
+) -> Map<str, f64> {
+    let nb = blk.len()
+    let b_sub = Vec.with_capacity<Box4>(nb)
+    let x0: f32 = 1e30f32; let y0: f32 = 1e30f32; let x1: f32 = -1e30f32; let y1: f32 = -1e30f32
+    let hts = Vec.with_capacity<f64>(nb)
+    let wds = Vec.with_capacity<f64>(nb)
+    let lefts = Vec.with_capacity<f64>(nb)
+    let rights = Vec.with_capacity<f64>(nb)
+    for i in blk {
+        let b = boxes[i]
+        b_sub.push(b)
+        if b.x0 < x0 { x0 = b.x0 }
+        if b.y0 < y0 { y0 = b.y0 }
+        if b.x1 > x1 { x1 = b.x1 }
+        if b.y1 > y1 { y1 = b.y1 }
+        hts.push((b.y1 - b.y0).to_f64())
+        wds.push((b.x1 - b.x0).to_f64())
+        lefts.push(b.x0.to_f64())
+        rights.push(b.x1.to_f64())
+    }
+    let all_h = Vec.with_capacity<f64>(boxes.len())
+    for b in boxes { all_h.push((b.y1 - b.y0).to_f64()) }
+    let page_h = median_f64(all_h)
+    if page_h <= 0.0 { page_h = 1.0 }
+    let med_h = median_f64(hts)
+    if med_h <= 0.0 { med_h = 1.0 }
+
+    let rows = parse_html_table(html_table)
+    let ncol = Vec.with_capacity<f64>(std.num.max(1u64, rows.len()))
+    let maxc: u64 = 0
+    let n_cells: u64 = 0
+    let n_full: u64 = 0
+    let sum_wc: f64 = 0.0
+    let n_num: u64 = 0
+    for r in rows {
+        ncol.push(r.len().to_f64())
+        if r.len() > maxc { maxc = r.len() }
+        for c in r {
+            n_cells += 1
+            if !c.is_empty() {
+                n_full += 1
+                sum_wc += split_ws(c).len().to_f64()
+                if is_num_cell(c) { n_num += 1 }
+            }
+        }
+    }
+    if ncol.is_empty() { ncol.push(0.0) }
+
+    let kv: f64 = 0.0
+    if maxc == 2 && rows.len() > 0 {
+        let kvc: u64 = 0
+        for r in rows {
+            if r.len() == 2 && !r[0].is_empty() && !r[1].is_empty() {
+                if r[0].ends_with(":") || (str_char_count(r[0]) <= 40 && !is_num_cell(r[0])) {
+                    kvc += 1
+                }
+            }
+        }
+        kv = kvc.to_f64() / rows.len().to_f64()
+    }
+
+    let alltxt = ""
+    let whole_m: u64 = 0
+    let sent_e: u64 = 0
+    let sum_chars: f64 = 0.0
+    for k in 0..nb {
+        let t = texts[blk[k]].trim()
+        if k > 0 { alltxt.push(" ") }
+        alltxt.push(t)
+        if is_whole_math(t) { whole_m += 1 }
+        if ends_with_sent(t) { sent_e += 1 }
+        sum_chars += str_char_count(t).to_f64()
+    }
+    let all_words = std.num.max(1u64, split_ws(alltxt).len())
+
+    // Softmax of summed cls_logits across block
+    let z = Vec.filled(N_BLOCK_CLASSES, 0.0f64)
+    let zmax = -1e300f64
+    for c in 0..N_BLOCK_CLASSES {
+        let s = 0.0f64
+        for i in blk { s += cls_logits[i * N_BLOCK_CLASSES + c].to_f64() }
+        z[c] = s
+        if s > zmax { zmax = s }
+    }
+    let zsum = 0.0f64
+    let probs = Vec.filled(N_BLOCK_CLASSES, 0.0f64)
+    for c in 0..N_BLOCK_CLASSES {
+        let e = std.f64.exp(z[c] - zmax)
+        probs[c] = e
+        zsum += e
+    }
+    for c in 0..N_BLOCK_CLASSES { probs[c] /= zsum }
+
+    // Alignment features
+    let g_rows_v = geo_rows(b_sub)
+    let gaps: Vec<f64> = []
+    let multi_cnt: u64 = 0
+    for gr in g_rows_v {
+        if gr.len() >= 2 { multi_cnt += 1 }
+        for k in 0..(if gr.len() > 0 { gr.len() - 1 } else { 0u64 }) {
+            gaps.push((b_sub[gr[k + 1]].x0 - b_sub[gr[k]].x1).to_f64() / med_h)
+        }
+    }
+    let g_gap = if !gaps.is_empty() { std.f64.ln(1.0 + std.f64.max(0.0, median_f64(gaps))) } else { 0.0 }
+    let g_gap_cv = if gaps.len() > 1 {
+        let mean_abs = 0.0
+        for g in gaps { mean_abs += std.f64.abs(g) }
+        mean_abs /= gaps.len().to_f64()
+        std_f64(gaps) / std.f64.max(1e-6, mean_abs)
+    } else { 0.0 }
+
+    let h_mean = 0.0
+    for v in hts { h_mean += v }
+    h_mean /= std.num.max(1u64, nb).to_f64()
+    let w_mean = 0.0
+    for v in wds { w_mean += v }
+    w_mean /= std.num.max(1u64, nb).to_f64()
+    let bb_w = (x1 - x0).to_f64()
+    let wide_cnt: u64 = 0
+    for w in wds { if w > 0.6 * bb_w { wide_cnt += 1 } }
+
+    let f: Map<str, f64> = Map.new()
+    f.insert("lines", std.f64.ln(1.0 + nb.to_f64()))
+    f.insert("rows", std.f64.ln(1.0 + rows.len().to_f64()))
+    f.insert("cols", std.f64.ln(1.0 + median_f64(ncol)))
+    f.insert("maxcols", std.f64.ln(1.0 + maxc.to_f64()))
+    f.insert("cells", std.f64.ln(1.0 + n_cells.to_f64()))
+    f.insert("rows_le3", if rows.len() <= 3 { 1.0 } else { 0.0 })
+    f.insert("cols_2", if maxc == 2 { 1.0 } else { 0.0 })
+    f.insert("fill", n_full.to_f64() / std.num.max(1u64, rows.len() * maxc).to_f64())
+    f.insert("words_cell", std.f64.ln(1.0 + (if n_full > 0 { sum_wc / n_full.to_f64() } else { 0.0 })))
+    f.insert("num_cells", n_num.to_f64() / std.num.max(1u64, n_full).to_f64())
+    f.insert("kv2", kv)
+    f.insert("math_tok", count_math_tokens(alltxt).to_f64() / all_words.to_f64())
+    f.insert("whole_math", whole_m.to_f64() / std.num.max(1u64, nb).to_f64())
+    f.insert("sent_end", sent_e.to_f64() / std.num.max(1u64, nb).to_f64())
+    f.insert("chars_line", std.f64.ln(1.0 + (if nb > 0 { sum_chars / nb.to_f64() } else { 0.0 })))
+    f.insert("lh_cv", std_f64(hts) / std.f64.max(1e-6, h_mean))
+    f.insert("lh_rel", med_h / page_h)
+    f.insert("area", ((x1 - x0) * (y1 - y0)).to_f64() / std.f64.max(1.0, (gray_w * gray_h).to_f64()))
+    f.insert("width", bb_w / std.f64.max(1.0, gray_w.to_f64()))
+    f.insert("tables_page", std.f64.ln(1.0 + n_tables.to_f64()))
+    f.insert("rule_h", 0.0)
+    f.insert("rule_v", 0.0)
+    f.insert("heads_ok", 0.0)
+    f.insert("tsr", tsr_flag)
+    for k in 0..N_BLOCK_CLASSES { f.insert("cls_${k}", probs[k]) }
+    f.insert("g_rows", std.f64.ln(1.0 + g_rows_v.len().to_f64()))
+    f.insert("g_lines_row", nb.to_f64() / std.num.max(1u64, g_rows_v.len()).to_f64())
+    f.insert("g_multi_rows", multi_cnt.to_f64() / std.num.max(1u64, g_rows_v.len()).to_f64())
+    f.insert("g_gap", g_gap)
+    f.insert("g_gap_cv", g_gap_cv)
+    f.insert("g_left_edges", count_distinct_edges(lefts, 0.5 * med_h).to_f64() / std.num.max(1u64, nb).to_f64())
+    f.insert("g_right_edges", count_distinct_edges(rights, 0.5 * med_h).to_f64() / std.num.max(1u64, nb).to_f64())
+    f.insert("g_width_cv", std_f64(wds) / std.f64.max(1e-6, w_mean))
+    f.insert("g_wide_lines", wide_cnt.to_f64() / std.num.max(1u64, nb).to_f64())
+    f
+}
+
+pub fn TableVerifier.p_false(v: TableVerifier, f: Map<str, f64>, rh: f64, rv: f64) -> f64 {
+    let z = v.bias
+    for k in 0..v.names.len() {
+        let nm = v.names[k]
+        let raw = if nm == "rule_h" { rh } else if nm == "rule_v" { rv } else { f.lookup(nm) ?? 0.0 }
+        let x = (raw - v.mean[k]) / v.scale[k]
+        z += x * v.w[k]
+    }
+    let zc = std.num.clamp(z, -50.0, 50.0)
+    1.0 / (1.0 + std.f64.exp(-zc))
+}
+
+pub fn TableVerifier.apply(
+    v: TableVerifier,
+    boxes: [Box4],
+    texts: [str],
+    order: [u64],
+    cls_in: [f32],
+    same: [f32],
+    cells: [Vec<(Box4, str)>],
+    tables_in: Map<str, str>,
+    gray: GrayImage
+) -> (Vec<f32>, Map<str, str>) {
+    let n = boxes.len()
+    let all_blks = split_blocks(order, same, n)
+    let tab_blks: Vec<Vec<u64>> = []
+    for b in all_blks {
+        if block_dominant_class(cls_in, b) == CLS_TABLE {
+            tab_blks.push(b.clone())
+        }
+    }
+    let out_cls = Vec.with_capacity<f32>(cls_in.len())
+    for x in cls_in { out_cls.push(x) }
+    let out_tab: Map<str, str> = Map.new()
+    for k in tables_in.keys_view() {
+        if tables_in.get_view(k) is .Some(val) { out_tab.insert(k.clone(), val.to_owned()) }
+    }
+    if tab_blks.is_empty() { return (out_cls, out_tab) }
+
+    for blk in tab_blks {
+        let key = block_key(blk)
+        let html = ""
+        let tsr_flag: f64 = 0.0
+        if out_tab.get_view(key) is .Some(h) {
+            html = h.to_owned()
+            tsr_flag = 1.0
+        } else if render_block_part(blk, boxes, texts, cls_in, true, cells) is .Some(h) {
+            html = move h
+        }
+        let f = compute_block_verify_features(blk, boxes, texts, cls_in, html, gray.h, gray.w, tab_blks.len(), tsr_flag)
+        // Corner shortcut across [0, 1] x [0, 1]
+        let c00 = v.p_false(f, 0.0, 0.0) >= v.threshold
+        let c01 = v.p_false(f, 0.0, 1.0) >= v.threshold
+        let c10 = v.p_false(f, 1.0, 0.0) >= v.threshold
+        let c11 = v.p_false(f, 1.0, 1.0) >= v.threshold
+        let is_false = if c00 == c01 && c00 == c10 && c00 == c11 {
+            c00
+        } else {
+            let x0: f32 = 1e30f32; let y0: f32 = 1e30f32; let x1: f32 = -1e30f32; let y1: f32 = -1e30f32
+            for i in blk {
+                let b = boxes[i]
+                if b.x0 < x0 { x0 = b.x0 }
+                if b.y0 < y0 { y0 = b.y0 }
+                if b.x1 > x1 { x1 = b.x1 }
+                if b.y1 > y1 { y1 = b.y1 }
+            }
+            let (hr, vr) = compute_ruling(gray, Box4 { x0, y0, x1, y1 })
+            v.p_false(f, hr, vr) >= v.threshold
+        }
+        if is_false {
+            for i in blk { out_cls[i * N_BLOCK_CLASSES + CLS_TABLE] = -1e4f32 }
+            let _ = out_tab.remove(key)
+        }
+    }
+    (out_cls, out_tab)
+}

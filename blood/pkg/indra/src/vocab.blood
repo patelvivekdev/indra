@@ -1,0 +1,99 @@
+namespace indra_tiny
+
+// Parses meta.json and the CTC character vocabulary for indra-tiny.
+
+pub struct Vocab {
+    pub chars: Vec<str>
+    pub space_id: i64
+}
+
+pub struct MetaConfig {
+    pub det_long_side: u64 = 1024
+    pub rec_height: u64 = 32
+    pub rec_window: u64 = 3
+    pub order_thumbs_interp: str = "linear"
+    pub tsr_rel_span: str = "rel2"
+    pub tsr_rel_layer: bool = true
+    pub vocab: Vocab
+}
+
+pub fn Vocab.decode(v: Vocab, ids: [i64]) -> str {
+    let raw = std.bytes.Bytes.new()
+    let n = v.chars.len().to_i64()
+    for id in ids {
+        if id >= 1 && id <= n {
+            raw.push_str(v.chars[(id - 1).to_u64()])
+        }
+    }
+    raw.to_str() ?? ""
+}
+
+pub fn Vocab.decode_toks(v: Vocab, toks: [Tok]) -> str {
+    let raw = ""
+    let n = v.chars.len().to_i64()
+    for tk in toks {
+        if tk.id >= 1 && tk.id <= n {
+            raw.push(v.chars[(tk.id - 1).to_u64()])
+        }
+    }
+    raw
+}
+
+pub fn Vocab.is_space(v: Vocab, id: i64) -> bool {
+    v.space_id >= 0 && id == v.space_id
+}
+
+priv fn parse_vocab_json(vocab_json: str) -> Vocab fails { Error } {
+    let bytes = std.bytes.of_str(vocab_json)
+    let cur = std.json.Cursor.new(bytes)
+    let chars: Vec<str> = []
+    let space_id: i64 = -1
+    let r = try {
+        let arr = cur.field("chars")?
+        let idx: u64 = 0
+        let arr_c = arr
+        while true {
+            let elem = try { arr_c.index(idx)? } catch { std.json.Bad { .. } => { break } }
+            let ch = elem.as_str()?
+            if ch == " " { space_id = (idx + 1).to_i64() }
+            chars.push(move ch)
+            idx += 1
+        }
+    } catch {
+        std.json.Bad { .. } => { fail err("failed to parse vocab JSON in meta.json") }
+    }
+    let _ = r
+    Vocab { chars, space_id }
+}
+
+pub fn load_meta(path: str) -> MetaConfig needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => { fail err("meta.json is not valid UTF-8") }
+        _ => ?
+    }
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes)
+    let det_long_side: u64 = try { cur.field("det_long_side")?.as_u64()? } catch { std.json.Bad { .. } => 1024u64 }
+    let rec_height: u64 = try { cur.field("rec_height")?.as_u64()? } catch { std.json.Bad { .. } => 32u64 }
+    let rec_window: u64 = try { cur.field("rec_window")?.as_u64()? } catch { std.json.Bad { .. } => 1u64 }
+    let order_thumbs_interp: str = try { cur.field("order_thumbs_interp")?.as_str()? } catch { std.json.Bad { .. } => "area" }
+    let tsr_rel_span: str = try { cur.field("tsr_rel_span")?.as_str()? } catch { std.json.Bad { .. } => "geo" }
+    let tsr_rel_layer: bool = try { cur.field("tsr_rel_layer")?.as_bool()? } catch { std.json.Bad { .. } => true }
+    let vocab_str: str = try {
+        cur.field("vocab")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => { fail err("meta.json missing 'vocab' string") }
+    }
+    let vocab = parse_vocab_json(vocab_str)?
+    MetaConfig {
+        det_long_side
+        rec_height
+        rec_window
+        order_thumbs_interp
+        tsr_rel_span
+        tsr_rel_layer
+        vocab
+    }
+}

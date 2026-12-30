@@ -1,0 +1,14 @@
+namespace indra_tiny
+
+test "vocab decode joins character ids and skips blanks" {
+    let vocab = Vocab { chars: ["a", "b", " "], space_id: 3 }
+    assert vocab.decode([1, 0, 2, 3]) == "ab "
+    assert vocab.decode([]) == ""
+}
+
+test "width batches keep nearby line widths together" {
+    let batches = width_batches([64, 70, 200], 64u64, 1.3, 64u64, 64u64 * 640u64)
+    assert batches.len() == 2
+    assert batches[0].len() == 2
+    assert batches[1].len() == 1
+}

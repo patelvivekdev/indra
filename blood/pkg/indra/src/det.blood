@@ -1,0 +1,340 @@
+namespace indra_tiny
+
+// Line detection pre- and post-processing matching indra_ocr.det_post and pipeline.py.
+
+pub const DET_CORE_X_SHRINK: f32 = 0.15f32
+pub const DET_OUT_STRIDE: u64 = 2
+pub const DET_INPUT_MULTIPLE: u64 = 32
+pub const ADAPTIVE_MIN_H: f32 = 9.0f32
+pub const ADAPTIVE_TARGET_H: f32 = 12.0f32
+pub const ADAPTIVE_MAX_SIDE: u64 = 2048
+pub const TILE_MIN_SIDE: u64 = 4096
+pub const TILE_SCALE: f64 = 0.75
+pub const TILE_SIZE: u64 = 1024
+pub const TILE_OVERLAP: u64 = 128
+pub const TILE_REGION_P: f32 = 0.15f32
+pub const PICTURE_MIN: f32 = 0.5f32
+pub const PICTURE_MIN_AREA: f32 = 0.004f32
+
+// Resize gray page so its long side is `long_side`, pad to multiple of 32 with 0 (white ink=0).
+pub fn page_to_input(gray: GrayImage, long_side: u64) -> (indra_onnx.Tensor, f64) {
+    let h = gray.h
+    let w = gray.w
+    let scale = long_side.to_f64() / std.num.max(h, w).to_f64()
+    let nh = std.num.max(1u64, std.f64.round(h.to_f64() * scale).to_u64())
+    let nw = std.num.max(1u64, std.f64.round(w.to_f64() * scale).to_u64())
+    let resized = nh != h || nw != w
+    let src = if resized { resize_gray(gray, nw, nh, scale < 1.0) } else { gray.clone_img() }
+    let ph = ((nh + DET_INPUT_MULTIPLE - 1) / DET_INPUT_MULTIPLE) * DET_INPUT_MULTIPLE
+    let pw = ((nw + DET_INPUT_MULTIPLE - 1) / DET_INPUT_MULTIPLE) * DET_INPUT_MULTIPLE
+    let out = Vec.filled(ph * pw, 0.0f32)
+    let inv = 1.0f32 / 255.0f32
+    let pix = src.data.view_of()
+    for y in 0..nh {
+        let srow = y * nw
+        let drow = y * pw
+        let x: u64 = 0
+        while x + 8 <= nw {
+            out[drow + x] = 1.0f32 - pix[srow + x].to_f32() * inv
+            out[drow + x + 1] = 1.0f32 - pix[srow + x + 1].to_f32() * inv
+            out[drow + x + 2] = 1.0f32 - pix[srow + x + 2].to_f32() * inv
+            out[drow + x + 3] = 1.0f32 - pix[srow + x + 3].to_f32() * inv
+            out[drow + x + 4] = 1.0f32 - pix[srow + x + 4].to_f32() * inv
+            out[drow + x + 5] = 1.0f32 - pix[srow + x + 5].to_f32() * inv
+            out[drow + x + 6] = 1.0f32 - pix[srow + x + 6].to_f32() * inv
+            out[drow + x + 7] = 1.0f32 - pix[srow + x + 7].to_f32() * inv
+            x += 8
+        }
+        while x < nw {
+            out[drow + x] = 1.0f32 - pix[srow + x].to_f32() * inv
+            x += 1
+        }
+    }
+    let t = indra_onnx.Tensor { dtype: .Float32, dims: [1, 1, ph, pw], f: out, i: [] }
+    (t, scale)
+}
+
+// Decode det.onnx output [1, C, h, w] (C >= 3: core logit, top dist, bot dist).
+// Returns Vec<DetBox> in detector input pixels.
+@overflow(wrap)
+pub fn decode_det(out: indra_onnx.Tensor, thresh: f32, min_area: u64) -> Vec<DetBox> {
+    let h = out.dims[2]
+    let w = out.dims[3]
+    let hw = h * w
+    let f = out.f.view_of()
+    let prob = Vec.filled(hw, 0.0f32)
+    let mask = Vec.filled(hw, 0u8)
+    for k in 0..hw {
+        let p = 1.0f32 / (1.0f32 + std.f32.exp(-f[k]))
+        prob[k] = p
+        if p > thresh { mask[k] = 1u8 }
+    }
+    let (n, lab, stats) = connected_components(mask, h, w, false)
+    if n <= 1 { return [] }
+
+    let s = DET_OUT_STRIDE.to_f32()
+    let sum_top = Vec.filled(n, 0.0f64)
+    let sum_bot = Vec.filled(n, 0.0f64)
+    let sum_sc = Vec.filled(n, 0.0f64)
+    let cnt = Vec.filled(n, 0u64)
+
+    for y in 0..h {
+        let yc = (y.to_f32() + 0.5f32) * s
+        let row = y * w
+        for x in 0..w {
+            let l = lab[row + x].to_u64()
+            if l == 0 { continue }
+            let idx = row + x
+            sum_top[l] += (yc - f[hw + idx]).to_f64()
+            sum_bot[l] += (yc + f[2 * hw + idx]).to_f64()
+            sum_sc[l] += prob[idx].to_f64()
+            cnt[l] += 1
+        }
+    }
+
+    let boxes: Vec<DetBox> = []
+    for i in 1..n {
+        if stats[i].area < min_area || cnt[i] == 0 { continue }
+        let c = cnt[i].to_f64()
+        let y0 = (sum_top[i] / c).to_f32()
+        let y1 = (sum_bot[i] / c).to_f32()
+        let sc = (sum_sc[i] / c).to_f32()
+        let lh = std.f32.max(1.0f32, y1 - y0)
+        let ex = std.f32.min(DET_CORE_X_SHRINK * lh, 0.5f32 * lh)
+        let x0 = stats[i].left.to_f32() * s - ex
+        let x1 = (stats[i].left + stats[i].width).to_f32() * s + ex
+        boxes.push(DetBox { x0, y0, x1, y1, score: sc })
+    }
+    boxes
+}
+
+pub fn picture_boxes(out: indra_onnx.Tensor, scale: f64, page_h: u64, page_w: u64) -> Vec<Box4> {
+    if out.dims.len() < 4 || out.dims[1] <= 3 { return [] }
+    let h = out.dims[2]
+    let w = out.dims[3]
+    let hw = h * w
+    let off = 3 * hw
+    let logit_t = std.f32.ln(PICTURE_MIN / (1.0f32 - PICTURE_MIN))
+    let mask = Vec.filled(hw, 0u8)
+    for k in 0..hw {
+        if out.f[off + k] > logit_t { mask[k] = 1u8 }
+    }
+    let (n, _, stats) = connected_components(mask, h, w, true)
+    let f = (2.0 / scale).to_f32()
+    let pw = page_w.to_f32()
+    let ph = page_h.to_f32()
+    let min_area = PICTURE_MIN_AREA * ph * pw
+    let res: Vec<Box4> = []
+    for i in 1..n {
+        let st = stats[i]
+        let x0 = st.left.to_f32() * f
+        let y0 = st.top.to_f32() * f
+        let x1 = std.f32.min((st.left + st.width).to_f32() * f, pw)
+        let y1 = std.f32.min((st.top + st.height).to_f32() * f, ph)
+        if (x1 - x0) * (y1 - y0) >= min_area {
+            res.push(Box4 { x0, y0, x1, y1 })
+        }
+    }
+    res
+}
+
+pub fn detect_at(det: indra_onnx.Session, gray: GrayImage, long_side: u64, threads: u64) -> (Vec<DetBox>, f64, indra_onnx.Tensor) needs { std.tasks.Tasks } fails { Error } {
+    let (x, s) = page_to_input(gray, long_side)
+    let feeds: Map<str, indra_onnx.Tensor> = Map.new()
+    feeds.insert("x", move x)
+    let outs = try {
+        det.run(move feeds, threads)?
+    } catch {
+        indra_onnx.Error { message } => { fail err("det.onnx failed: ${message}") }
+    }
+    let boxes = decode_det(outs[0], 0.5f32, 2u64)
+    let out = std.mem.replace(mut outs[0], indra_onnx.Tensor.empty())
+    (boxes, s, out)
+}
+
+priv fn median_det_h(boxes: [DetBox]) -> f32 {
+    let hs = Vec.with_capacity<f32>(boxes.len())
+    for b in boxes { hs.push(b.y1 - b.y0) }
+    median_f32(hs)
+}
+
+priv fn detect_tiled(det: indra_onnx.Session, gray: GrayImage, prob_out: indra_onnx.Tensor, s: f64, threads: u64) -> Vec<DetBox> needs { std.tasks.Tasks } fails { Error } {
+    let ph = prob_out.dims[2]
+    let pw = prob_out.dims[3]
+    let hw = ph * pw
+    let logit_t = std.f32.ln(TILE_REGION_P / (1.0f32 - TILE_REGION_P))
+    let raw_mask = Vec.filled(hw, 0u8)
+    for k in 0..hw {
+        if prob_out.f[k] > logit_t { raw_mask[k] = 1u8 }
+    }
+    let dil_mask = dilate_5x5(raw_mask, ph, pw)
+
+    let h = gray.h
+    let w = gray.w
+    let k = TILE_SCALE
+    let step = TILE_SIZE - TILE_OVERLAP
+    let span = TILE_SIZE.to_f64() / k
+    let sh = std.f64.ceil(h.to_f64() * k).to_u64()
+    let sw = std.f64.ceil(w.to_f64() * k).to_u64()
+
+    let ys: Vec<u64> = []
+    let y_lim = if sh > TILE_OVERLAP { sh - TILE_OVERLAP } else { 1u64 }
+    let ty: u64 = 0
+    while ty < y_lim { ys.push(ty); ty += step }
+
+    let xs: Vec<u64> = []
+    let x_lim = if sw > TILE_OVERLAP { sw - TILE_OVERLAP } else { 1u64 }
+    let tx: u64 = 0
+    while tx < x_lim { xs.push(tx); tx += step }
+
+    let found_tile_y: Vec<u64> = []
+    let found_tile_x: Vec<u64> = []
+    let found_boxes: Vec<DetBox> = []
+    let found_edge: Vec<bool> = []
+
+    for ty_v in ys {
+        for tx_v in xs {
+            let py0 = ty_v.to_f64() / k
+            let px0 = tx_v.to_f64() / k
+            let py1 = std.f64.min(h.to_f64(), py0 + span)
+            let px1 = std.f64.min(w.to_f64(), px0 + span)
+            let ry0 = std.num.min(ph, (py0 * s / DET_OUT_STRIDE.to_f64()).to_u64())
+            let ry1 = std.num.min(ph, std.f64.ceil(py1 * s / DET_OUT_STRIDE.to_f64()).to_u64() + 1)
+            let rx0 = std.num.min(pw, (px0 * s / DET_OUT_STRIDE.to_f64()).to_u64())
+            let rx1 = std.num.min(pw, std.f64.ceil(px1 * s / DET_OUT_STRIDE.to_f64()).to_u64() + 1)
+            let any_on = false
+            for ry in ry0..ry1 {
+                for rx in rx0..rx1 {
+                    if dil_mask[ry * pw + rx] != 0 { any_on = true; break }
+                }
+                if any_on { break }
+            }
+            if !any_on { continue }
+
+            let cy0_i = py0.to_u64()
+            let cy1_i = std.num.min(h, std.f64.ceil(py1).to_u64())
+            let cx0_i = px0.to_u64()
+            let cx1_i = std.num.min(w, std.f64.ceil(px1).to_u64())
+            let ch = cy1_i - cy0_i
+            let cw = cx1_i - cx0_i
+            if ch == 0 || cw == 0 { continue }
+            let crop_data = Vec.with_capacity<u8>(ch * cw)
+            for ry in cy0_i..cy1_i {
+                let srow = ry * w
+                for rx in cx0_i..cx1_i { crop_data.push(gray.data[srow + rx]) }
+            }
+            let crop = GrayImage { h: ch, w: cw, data: crop_data }
+            let ls = std.num.max(1u64, std.f64.round(std.num.max(ch, cw).to_f64() * k).to_u64())
+            let (tb, cs, _) = detect_at(det, crop, ls, threads)?
+            if tb.is_empty() { continue }
+
+            let m = (TILE_OVERLAP.to_f64() * 0.5) / k
+            let core_x0 = px0 + (if tx_v > 0 { m } else { -1e9 })
+            let core_y0 = py0 + (if ty_v > 0 { m } else { -1e9 })
+            let core_x1 = px1 - (if tx_v + step < sw - TILE_OVERLAP { m } else { -1e9 })
+            let core_y1 = py1 - (if ty_v + step < sh - TILE_OVERLAP { m } else { -1e9 })
+            let inv_cs = (1.0 / cs).to_f32()
+
+            for b in tb {
+                let bx0 = b.x0 * inv_cs + px0.to_f32()
+                let by0 = b.y0 * inv_cs + py0.to_f32()
+                let bx1 = b.x1 * inv_cs + px0.to_f32()
+                let by1 = b.y1 * inv_cs + py0.to_f32()
+                let cx = 0.5 * (bx0 + bx1).to_f64()
+                let cy = 0.5 * (by0 + by1).to_f64()
+                if cx >= core_x0 && cx < core_x1 && cy >= core_y0 && cy < core_y1 {
+                    let lh = (by1 - by0).to_f64()
+                    let is_edge = bx0.to_f64() < core_x0 + lh
+                        || bx1.to_f64() > core_x1 - lh
+                        || by0.to_f64() < core_y0 + lh
+                        || by1.to_f64() > core_y1 - lh
+                    found_tile_y.push(ty_v)
+                    found_tile_x.push(tx_v)
+                    found_boxes.push(DetBox { x0: bx0, y0: by0, x1: bx1, y1: by1, score: b.score })
+                    found_edge.push(is_edge)
+                }
+            }
+        }
+    }
+
+    if found_boxes.is_empty() { return [] }
+    let nf = found_boxes.len()
+    let alive = Vec.filled(nf, true)
+    for a in 0..nf {
+        if !alive[a] || !found_edge[a] { continue }
+        for c in 0..nf {
+            if c == a || !alive[c] || !found_edge[c] { continue }
+            if found_tile_y[c] == found_tile_y[a] && found_tile_x[c] == found_tile_x[a] { continue }
+            let ba = found_boxes[a]
+            let bc = found_boxes[c]
+            let hgt = std.f32.min(ba.y1 - ba.y0, bc.y1 - bc.y0)
+            let vov = std.f32.min(ba.y1, bc.y1) - std.f32.max(ba.y0, bc.y0)
+            let gap = std.f32.max(ba.x0, bc.x0) - std.f32.min(ba.x1, bc.x1)
+            if hgt > 0.0f32 && vov > 0.5f32 * hgt && gap < hgt {
+                found_boxes[a] = DetBox {
+                    x0: std.f32.min(ba.x0, bc.x0)
+                    y0: std.f32.min(ba.y0, bc.y0)
+                    x1: std.f32.max(ba.x1, bc.x1)
+                    y1: std.f32.max(ba.y1, bc.y1)
+                    score: std.f32.max(ba.score, bc.score)
+                }
+                alive[c] = false
+            }
+        }
+    }
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let out: Vec<DetBox> = []
+    for i in 0..nf {
+        if alive[i] {
+            let b = found_boxes[i]
+            out.push(DetBox {
+                x0: std.f32.clamp(b.x0, 0.0f32, wf)
+                y0: std.f32.clamp(b.y0, 0.0f32, hf)
+                x1: std.f32.clamp(b.x1, 0.0f32, wf)
+                y1: std.f32.clamp(b.y1, 0.0f32, hf)
+                score: b.score
+            })
+        }
+    }
+    out
+}
+
+pub fn detect_all(det: indra_onnx.Session, gray: GrayImage, long_side: u64, adaptive: bool, threads: u64) -> (Vec<DetBox>, Vec<Box4>) needs { std.tasks.Tasks } fails { Error } {
+    let (boxes, s, raw_out) = detect_at(det, gray, long_side, threads)?
+    if adaptive && boxes.len() >= 8 {
+        let med_h = median_det_h(boxes)
+        if med_h < ADAPTIVE_MIN_H {
+            let raw_ls = std.f64.min(
+                ADAPTIVE_MAX_SIDE.to_f64(),
+                long_side.to_f64() * ADAPTIVE_TARGET_H.to_f64() / std.f64.max(med_h.to_f64(), 1.0)
+            ).to_u64()
+            let ls = (raw_ls / 32) * 32
+            if ls > long_side {
+                let (b2, s2, out2) = detect_at(det, gray, ls, threads)?
+                boxes = move b2
+                s = s2
+                raw_out = move out2
+            }
+        }
+    }
+    let pics = picture_boxes(raw_out, s, gray.h, gray.w)
+    if std.num.max(gray.h, gray.w) > TILE_MIN_SIDE && boxes.len() >= 8 && median_det_h(boxes) < ADAPTIVE_MIN_H {
+        let tiled = detect_tiled(det, gray, raw_out, s, threads)?
+        return (tiled, pics)
+    }
+    let inv_s = (1.0 / s).to_f32()
+    let wf = gray.w.to_f32()
+    let hf = gray.h.to_f32()
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        boxes[i] = DetBox {
+            x0: std.f32.clamp(b.x0 * inv_s, 0.0f32, wf)
+            y0: std.f32.clamp(b.y0 * inv_s, 0.0f32, hf)
+            x1: std.f32.clamp(b.x1 * inv_s, 0.0f32, wf)
+            y1: std.f32.clamp(b.y1 * inv_s, 0.0f32, hf)
+            score: b.score
+        }
+    }
+    (boxes, pics)
+}

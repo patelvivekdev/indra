@@ -1,0 +1,9 @@
+Package {
+    name: "indra_tiny"
+    caps: [.Fs, .Clock, .Scheduler]
+    test_caps: [.Fs, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "indra_onnx", caps: [.Scheduler] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

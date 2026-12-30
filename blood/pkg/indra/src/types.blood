@@ -1,0 +1,363 @@
+namespace indra_tiny
+
+pub struct Error {
+    pub message: str
+}
+
+pub fn err(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+@derive(Copy)
+pub struct Box4 {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+@derive(Copy)
+pub struct DetBox {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub score: f32
+}
+
+@derive(Copy)
+pub struct Tok {
+    pub id: i64
+    pub x: f32
+}
+
+pub struct RecLine {
+    pub text: str
+    pub conf: f32
+    pub toks: Vec<Tok>
+}
+
+pub fn RecLine.clone_rec(r: RecLine) -> RecLine {
+    RecLine { text: r.text.clone(), conf: r.conf, toks: r.toks.clone() }
+}
+
+pub struct Word {
+    pub box4: Box4
+    pub text: str
+}
+
+pub struct Line {
+    pub box4: Box4
+    pub text: str
+    pub conf: f32
+    pub words: Vec<Word>
+}
+
+pub struct Block {
+    pub label: str
+    pub bbox: Box4
+    pub text: str
+}
+
+@derive(Copy)
+pub struct Timings {
+    pub orient_ms: f64 = 0.0
+    pub det_ms: f64 = 0.0
+    pub rec_ms: f64 = 0.0
+    pub order_ms: f64 = 0.0
+    pub table_ms: f64 = 0.0
+    pub total_ms: f64 = 0.0
+}
+
+pub struct Page {
+    pub lines: Vec<Line>
+    pub blocks: Vec<Block>
+    pub markdown: str
+    pub rotation: i64
+    pub skew: f64
+    pub vertical: bool
+    pub timings: Timings
+}
+
+pub fn Page.text(p: Page) -> str {
+    let out = ""
+    for i in 0..p.lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(p.lines[i].text)
+    }
+    out
+}
+
+@derive(Copy)
+pub struct OcrOptions {
+    pub turn: bool = true
+    pub has_fixed_rotation: bool = false
+    pub fixed_rotation: i64 = 0
+    pub adaptive: bool = true
+    pub furniture: bool = false
+    pub words: bool = false
+    pub orient_min: f32 = 0.95f32
+}
+
+// Block class names matching indra_ocr.order_post.BLOCK_CLASSES
+pub const CLS_TEXT: u64 = 0
+pub const CLS_SECTION: u64 = 1
+pub const CLS_HEADER: u64 = 2
+pub const CLS_FOOTER: u64 = 3
+pub const CLS_LIST: u64 = 4
+pub const CLS_TABLE: u64 = 5
+pub const CLS_CAPTION: u64 = 6
+pub const CLS_FOOTNOTE: u64 = 7
+pub const CLS_TOC: u64 = 8
+pub const CLS_FORM: u64 = 9
+pub const N_BLOCK_CLASSES: u64 = 10
+
+pub fn block_class_name(id: u64) -> str {
+    match id {
+        0u64 => "Text"
+        1u64 => "Section-Header"
+        2u64 => "Page-Header"
+        3u64 => "Page-Footer"
+        4u64 => "List-Group"
+        5u64 => "Table"
+        6u64 => "Caption"
+        7u64 => "Footnote"
+        8u64 => "Table-Of-Contents"
+        9u64 => "Form"
+        _ => "Text"
+    }
+}
+
+pub fn is_grid_class(id: u64) -> bool {
+    id == CLS_TABLE || id == CLS_FORM || id == CLS_TOC
+}
+
+pub fn median_f32(xs: [f32]) -> f32 {
+    if xs.len() == 0 { return 0.0f32 }
+    let v = Vec.with_capacity<f32>(xs.len())
+    for x in xs { v.push(x) }
+    v.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let n = v.len()
+    if (n & 1u64) == 1 {
+        v[n / 2]
+    } else {
+        0.5f32 * (v[n / 2 - 1] + v[n / 2])
+    }
+}
+
+pub fn median_f64(xs: [f64]) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let v = Vec.with_capacity<f64>(xs.len())
+    for x in xs { v.push(x) }
+    v.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let n = v.len()
+    if (n & 1u64) == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    }
+}
+
+pub fn round_f32_1(x: f32) -> f32 {
+    (std.f64.round(x.to_f64() * 10.0) / 10.0).to_f32()
+}
+
+pub fn round_f64_2(x: f64) -> f64 {
+    std.f64.round(x * 100.0) / 100.0
+}
+
+pub fn round_f32_4(x: f32) -> f32 {
+    (std.f64.round(x.to_f64() * 10000.0) / 10000.0).to_f32()
+}
+
+pub fn round_box_1(b: Box4) -> Box4 {
+    Box4 { x0: round_f32_1(b.x0), y0: round_f32_1(b.y0), x1: round_f32_1(b.x1), y1: round_f32_1(b.y1) }
+}
+
+pub fn html_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38u8 { out.push("&amp;") }
+        else if b == 60u8 { out.push("&lt;") }
+        else if b == 62u8 { out.push("&gt;") }
+        else {
+            let j = i + 1
+            while j < s.len() {
+                let c = s.byte(j)
+                if c == 38u8 || c == 60u8 || c == 62u8 { break }
+                j += 1
+            }
+            out.push(s[i..j])
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+// Unicode character classification helpers for Latin/European/general text in indra-tiny
+pub fn is_digit_cp(c: u32) -> bool {
+    c >= 0x30u32 && c <= 0x39u32
+}
+
+pub fn is_upper_cp(c: u32) -> bool {
+    (c >= 0x41u32 && c <= 0x5Au32)
+        || (c >= 0xC0u32 && c <= 0xD6u32)
+        || (c >= 0xD8u32 && c <= 0xDEu32)
+        || (c >= 0x0100u32 && c <= 0x017Eu32 && (c & 1u32) == 0)
+        || (c >= 0x0391u32 && c <= 0x03A9u32)
+        || (c >= 0x0410u32 && c <= 0x042Fu32)
+}
+
+pub fn is_lower_cp(c: u32) -> bool {
+    (c >= 0x61u32 && c <= 0x7Au32)
+        || (c >= 0xDFu32 && c <= 0xF6u32)
+        || (c >= 0xF8u32 && c <= 0xFFu32)
+        || (c >= 0x0101u32 && c <= 0x017Fu32 && (c & 1u32) == 1)
+        || (c >= 0x03B1u32 && c <= 0x03C9u32)
+        || (c >= 0x0430u32 && c <= 0x044Fu32)
+}
+
+pub fn is_alpha_cp(c: u32) -> bool {
+    is_upper_cp(c)
+        || is_lower_cp(c)
+        || (c >= 0x0180u32 && c <= 0x024Fu32)
+        || (c >= 0x1E00u32 && c <= 0x1EFFu32)
+        || (c >= 0x0370u32 && c <= 0x03FFu32)
+        || (c >= 0x0400u32 && c <= 0x04FFu32)
+        || (c >= 0x0590u32 && c <= 0x06FFu32)
+        || (c >= 0x4E00u32 && c <= 0x9FFFu32)
+        || (c >= 0x3040u32 && c <= 0x30FFu32)
+        || (c >= 0xAC00u32 && c <= 0xD7AFu32)
+}
+
+pub fn is_latin_cp(c: u32) -> bool {
+    (c >= 0x41u32 && c <= 0x5Au32)
+        || (c >= 0x61u32 && c <= 0x7Au32)
+        || (c >= 0xC0u32 && c <= 0xD6u32)
+        || (c >= 0xD8u32 && c <= 0xF6u32)
+        || (c >= 0xF8u32 && c <= 0x024Fu32)
+        || (c >= 0x1E00u32 && c <= 0x1EFFu32)
+}
+
+pub fn is_punct_cp(c: u32) -> bool {
+    (c >= 0x21u32 && c <= 0x23u32)
+        || (c >= 0x25u32 && c <= 0x2Au32)
+        || (c >= 0x2Cu32 && c <= 0x2Fu32)
+        || c == 0x3Au32 || c == 0x3Bu32 || c == 0x3Fu32 || c == 0x40u32
+        || (c >= 0x5Bu32 && c <= 0x5Du32)
+        || c == 0x5Fu32 || c == 0x7Bu32 || c == 0x7Du32
+        || (c >= 0x2010u32 && c <= 0x2027u32)
+        || (c >= 0x2030u32 && c <= 0x205Eu32)
+        || c == 0xA1u32 || c == 0xA7u32 || c == 0xABu32 || c == 0xB6u32 || c == 0xB7u32 || c == 0xBBu32 || c == 0xBFu32
+}
+
+pub fn is_symbol_cp(c: u32) -> bool {
+    c == 0x24u32 || c == 0x2Bu32 || (c >= 0x3Cu32 && c <= 0x3Eu32)
+        || c == 0x5Eu32 || c == 0x60u32 || c == 0x7Cu32 || c == 0x7Eu32
+        || (c >= 0xA2u32 && c <= 0xA6u32)
+        || c == 0xA8u32 || c == 0xA9u32 || c == 0xACu32 || c == 0xAEu32 || c == 0xAFu32
+        || (c >= 0xB0u32 && c <= 0xB1u32) || c == 0xD7u32 || c == 0xF7u32
+        || (c >= 0x20A0u32 && c <= 0x20CFu32)
+        || (c >= 0x2190u32 && c <= 0x23FFu32)
+        || (c >= 0x25A0u32 && c <= 0x26FFu32)
+}
+
+pub fn is_cjk_cp(c: u32) -> bool {
+    (c >= 0x3000u32 && c <= 0x30FFu32)
+        || (c >= 0x3400u32 && c <= 0x9FFFu32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32)
+        || (c >= 0xFF00u32 && c <= 0xFFEFu32)
+        || (c >= 0x20000u32 && c <= 0x2FA1Fu32)
+}
+
+pub fn is_wide_cp(c: u32) -> bool {
+    (c >= 0x1100u32 && c <= 0x115Fu32)
+        || (c >= 0x2E80u32 && c <= 0xA4CFu32)
+        || (c >= 0xAC00u32 && c <= 0xD7A3u32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32)
+        || (c >= 0xFF00u32 && c <= 0xFF60u32)
+        || (c >= 0x20000u32 && c <= 0x2FA1Fu32)
+}
+
+pub fn display_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        n += if is_wide_cp(c) { 2 } else { 1 }
+    }
+    n
+}
+
+pub fn str_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub fn first_char(s: str) -> u32 {
+    for c in s.chars() { return c }
+    0u32
+}
+
+pub fn cp_u32(c: u32) -> u32 { c }
+
+pub fn last_char(s: str) -> u32 {
+    let last: u32 = 0
+    for c in s.chars() { last = cp_u32(c) }
+    last
+}
+
+pub fn push_cp(mut out: Vec<u8>, c: u32) {
+    if c < 0x80u32 {
+        out.push(c.to_u8())
+    } else if c < 0x800u32 {
+        out.push((0xC0u32 | (c >> 6u32)).to_u8())
+        out.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        out.push((0xE0u32 | (c >> 12u32)).to_u8())
+        out.push((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else {
+        out.push((0xF0u32 | (c >> 18u32)).to_u8())
+        out.push((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    }
+}
+
+pub fn lower_cp(c: u32) -> u32 {
+    if c >= 0x41u32 && c <= 0x5Au32 { return c + 32u32 }
+    if (c >= 0xC0u32 && c <= 0xD6u32) || (c >= 0xD8u32 && c <= 0xDEu32) { return c + 32u32 }
+    if c >= 0x0100u32 && c <= 0x017Eu32 && (c & 1u32) == 0 { return c + 1u32 }
+    c
+}
+
+pub fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 13u8) {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 10u8 && s.byte(i) != 13u8 {
+            i += 1
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+pub fn collapse_ws(s: str) -> str {
+    let parts = split_ws(s)
+    std.text.join(parts, " ")
+}

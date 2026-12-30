@@ -1,0 +1,442 @@
+namespace indra_tiny
+
+// Layout block assembly, paragraph joining, geometric fallback tables, and
+// Markdown rendering matching indra_ocr.layout_post.
+
+pub fn join_lines(texts: [str]) -> str {
+    let out = ""
+    for raw in texts {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        let joined_hyph = false
+        if out.len() > 1 && out.ends_with("-") {
+            // Check second-to-last char is alpha and first char of t is lowercase alpha
+            let prev_c: u32 = 0
+            let last_c: u32 = 0
+            for c in out.chars() { prev_c = last_c; last_c = cp_u32(c) }
+            let fc = first_char(t)
+            if is_alpha_cp(prev_c) && is_alpha_cp(fc) && is_lower_cp(fc) {
+                out = out[0..out.len() - 1].clone()
+                out.push(t)
+                joined_hyph = true
+            }
+        }
+        if !joined_hyph {
+            if !out.is_empty() && is_cjk_cp(last_char(out)) && is_cjk_cp(first_char(t)) {
+                out.push(t)
+            } else if out.is_empty() {
+                out = t
+            } else {
+                out.push(" ")
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+priv fn is_whole_math(s: str) -> bool {
+    let t = s.trim()
+    if t.len() < 3 || t.byte(0) != 36u8 || t.byte(t.len() - 1) != 36u8 { return false }
+    for i in 1..(t.len() - 1) {
+        if t.byte(i) == 36u8 { return false }
+    }
+    true
+}
+
+// Matches ^\s*([•\-–▪◦*·→]|\(?\d{1,3}[.)]|\(?[a-zA-Z][.)])(\s|$)
+priv fn is_list_item_start(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    let chars: Vec<u32> = []
+    for c in t.chars() {
+        chars.push(cp_u32(c))
+        if chars.len() >= 8 { break }
+    }
+    let m = chars.len()
+    let c0 = chars[0]
+    let after_ok = fn_ws_or_end(chars, 1)
+    if (c0 == 0x2022u32 || c0 == 0x2Du32 || c0 == 0x2013u32 || c0 == 0x25AAu32
+        || c0 == 0x25E6u32 || c0 == 0x2Au32 || c0 == 0xB7u32 || c0 == 0x2192u32) && after_ok
+    {
+        return true
+    }
+    let pos: u64 = if c0 == 0x28u32 { 1u64 } else { 0u64 }
+    if pos >= m { return false }
+    // 1..3 digits followed by . or )
+    let d_end = pos
+    while d_end < m && d_end - pos < 3 && is_digit_cp(chars[d_end]) { d_end += 1 }
+    if d_end > pos && d_end < m && (chars[d_end] == 0x2Eu32 || chars[d_end] == 0x29u32) && fn_ws_or_end(chars, d_end + 1) {
+        return true
+    }
+    // single ASCII letter followed by . or )
+    if is_ascii_letter_cp(chars[pos]) && pos + 1 < m && (chars[pos + 1] == 0x2Eu32 || chars[pos + 1] == 0x29u32) && fn_ws_or_end(chars, pos + 2) {
+        return true
+    }
+    false
+}
+
+priv fn fn_ws_or_end(chars: [u32], idx: u64) -> bool {
+    if idx >= chars.len() { return true }
+    let c = chars[idx]
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32
+}
+
+priv fn geo_rows(boxes: [Box4]) -> Vec<Vec<u64>> {
+    let n = boxes.len()
+    if n == 0 { return [] }
+    let cys = Vec.with_capacity<f32>(n)
+    let hs = Vec.with_capacity<f32>(n)
+    for b in boxes {
+        cys.push(0.5f32 * (b.y0 + b.y1))
+        hs.push(b.y1 - b.y0)
+    }
+    let h = median_f32(hs)
+    let ord = Vec.with_capacity<u64>(n)
+    for i in 0..n { ord.push(i) }
+    ord.sort_by { a, b =>
+        if cys[a] < cys[b] { .Less } else if cys[a] > cys[b] { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let rows: Vec<Vec<u64>> = []
+    for i in ord {
+        if rows.len() > 0 {
+            let last_r = rows[rows.len() - 1]
+            let mcy: f32 = 0.0f32
+            for j in last_r { mcy += cys[j] }
+            mcy /= last_r.len().to_f32()
+            if std.f32.abs(cys[i] - mcy) < 0.5f32 * h {
+                rows[rows.len() - 1].push(i)
+                continue
+            }
+        }
+        rows.push([i])
+    }
+    for ri in 0..rows.len() {
+        rows[ri].sort_by { a, b =>
+            if boxes[a].x0 < boxes[b].x0 { .Less } else if boxes[a].x0 > boxes[b].x0 { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+    }
+    rows
+}
+
+priv fn merge_wrapped_rows(rows: [Vec<u64>], boxes: [Box4]) -> Vec<Vec<u64>> {
+    if rows.len() < 3 {
+        let out: Vec<Vec<u64>> = []
+        for r in rows { out.push(r.clone()) }
+        return out
+    }
+    let hs = Vec.with_capacity<f32>(boxes.len())
+    for b in boxes { hs.push(b.y1 - b.y0) }
+    let h = median_f32(hs)
+    let gaps = Vec.with_capacity<f32>(rows.len() - 1)
+    for k in 0..(rows.len() - 1) {
+        let cur_max: f32 = -1e30f32
+        for i in rows[k] { if boxes[i].y1 > cur_max { cur_max = boxes[i].y1 } }
+        let nxt_min: f32 = 1e30f32
+        for i in rows[k + 1] { if boxes[i].y0 < nxt_min { nxt_min = boxes[i].y0 } }
+        gaps.push(nxt_min - cur_max)
+    }
+    let med = median_f32(gaps)
+    let out: Vec<Vec<u64>> = [rows[0].clone()]
+    let prev_len = rows[0].len()
+    for k in 0..gaps.len() {
+        let g = gaps[k]
+        let r = rows[k + 1]
+        if g < 0.5f32 * med && g < 0.6f32 * h && r.len() < prev_len {
+            for id in r { out[out.len() - 1].push(id) }
+        } else {
+            out.push(r.clone())
+        }
+        prev_len = r.len()
+    }
+    out
+}
+
+pub fn geo_table_html(boxes: [Box4], texts: [str]) -> str {
+    let n = boxes.len()
+    if n == 0 { return "" }
+    let rows = geo_rows(boxes)
+    let mnx: f32 = 1e30f32
+    let mxx: f32 = -1e30f32
+    for b in boxes {
+        if b.x0 < mnx { mnx = b.x0 }
+        if b.x1 > mxx { mxx = b.x1 }
+    }
+    let span_x = mxx - mnx
+    let width: u64 = 0
+    for r in rows { if r.len() > width { width = r.len() } }
+    if rows.len() > 2 && rows[0].len() == 1 && width > 1 {
+        let t0 = rows[0][0]
+        if boxes[t0].x1 - boxes[t0].x0 > 0.6f32 * span_x {
+            let kb: Vec<Box4> = []
+            let kt: Vec<str> = []
+            for k in 0..n {
+                if k != t0 { kb.push(boxes[k]); kt.push(texts[k].clone()) }
+            }
+            let rest = geo_table_html(kb, kt)
+            return "${texts[t0]}\n\n${rest}"
+        }
+    }
+
+    let full: Vec<Vec<u64>> = []
+    for r in rows { if r.len() == width { full.push(r.clone()) } }
+    let mrows = merge_wrapped_rows(rows, boxes)
+
+    let band_lo = Vec.with_capacity<f32>(width)
+    let band_hi = Vec.with_capacity<f32>(width)
+    for c in 0..width {
+        let xs0 = Vec.with_capacity<f32>(full.len())
+        let xs1 = Vec.with_capacity<f32>(full.len())
+        for r in full {
+            xs0.push(boxes[r[c]].x0)
+            xs1.push(boxes[r[c]].x1)
+        }
+        band_lo.push(median_f32(xs0))
+        band_hi.push(median_f32(xs1))
+    }
+
+    let edges = Vec.with_capacity<f32>(width + 1)
+    edges.push(-1e30f32)
+    for c in 0..(width - 1) {
+        edges.push(0.5f32 * (band_hi[c] + band_lo[c + 1]))
+    }
+    edges.push(1e30f32)
+
+    let out = "<table>"
+    for ri in 0..mrows.len() {
+        let tag = if ri == 0 && mrows.len() > 1 { "th" } else { "td" }
+        let r_sorted = mrows[ri].clone()
+        r_sorted.sort_by { a, b =>
+            if boxes[a].y0 < boxes[b].y0 { .Less }
+            else if boxes[a].y0 > boxes[b].y0 { .Greater }
+            else if boxes[a].x0 < boxes[b].x0 { .Less }
+            else if boxes[a].x0 > boxes[b].x0 { .Greater }
+            else { .Equal }
+        }
+        let cell_span = Vec.filled(width, 0u64)
+        let cell_txt = Vec.filled(width, "")
+        for k in r_sorted {
+            let x0 = boxes[k].x0
+            let x1 = boxes[k].x1
+            let first: u64 = 0
+            while first + 1 < width && edges[first + 1] <= x0 { first += 1 }
+            let last: u64 = 0
+            while last + 1 < width && edges[last + 1] <= x1 { last += 1 }
+            let spans: Vec<u64> = []
+            for c in first..(last + 1) {
+                let ov = std.f32.min(x1, band_hi[c]) - std.f32.max(x0, band_lo[c])
+                if ov > 0.5f32 * (band_hi[c] - band_lo[c]) { spans.push(c) }
+            }
+            let c0 = if spans.is_empty() { first } else { spans[0] }
+            let sp_n = if spans.is_empty() { 1u64 } else { spans.len() }
+            if cell_span[c0] == 0 {
+                cell_span[c0] = sp_n
+                cell_txt[c0] = texts[k].clone()
+            } else {
+                if sp_n > cell_span[c0] { cell_span[c0] = sp_n }
+                cell_txt[c0].push(" ")
+                cell_txt[c0].push(texts[k])
+            }
+        }
+        out.push("\n<tr>")
+        let c: u64 = 0
+        while c < width {
+            if cell_span[c] > 0 {
+                let sp = cell_span[c]
+                let esc = html_escape(cell_txt[c])
+                if sp > 1 {
+                    out.push("<${tag} colspan=\"${sp}\">${esc}</${tag}>")
+                } else {
+                    out.push("<${tag}>${esc}</${tag}>")
+                }
+                c += sp
+            } else {
+                out.push("<${tag}></${tag}>")
+                c += 1
+            }
+        }
+        out.push("</tr>")
+    }
+    out.push("\n</table>")
+    out
+}
+
+pub fn page_blocks(boxes: [Box4], texts: [str], order: [u64], cls_logits: [f32], same: [f32]) -> Vec<Block> {
+    let n = boxes.len()
+    let blocks = split_blocks(order, same, n)
+    let out: Vec<Block> = []
+    for blk in blocks {
+        let dom = block_dominant_class(cls_logits, blk)
+        let x0: f32 = 1e30f32
+        let y0: f32 = 1e30f32
+        let x1: f32 = -1e30f32
+        let y1: f32 = -1e30f32
+        let txt = ""
+        for k in 0..blk.len() {
+            let i = blk[k]
+            let b = boxes[i]
+            if b.x0 < x0 { x0 = b.x0 }
+            if b.y0 < y0 { y0 = b.y0 }
+            if b.x1 > x1 { x1 = b.x1 }
+            if b.y1 > y1 { y1 = b.y1 }
+            if k > 0 { txt.push("\n") }
+            txt.push(texts[i])
+        }
+        out.push(Block {
+            label: block_class_name(dom)
+            bbox: round_box_1(Box4 { x0, y0, x1, y1 })
+            text: txt
+        })
+    }
+    out
+}
+
+pub fn block_key(blk: [u64]) -> str {
+    let s = ""
+    for k in 0..blk.len() {
+        if k > 0 { s.push(",") }
+        std.text.push_u64(mut s, blk[k])
+    }
+    s
+}
+
+pub fn render_block_part(
+    blk: [u64],
+    boxes: [Box4],
+    texts: [str],
+    cls_logits: [f32],
+    keep_furniture: bool,
+    cells: [Vec<(Box4, str)>]
+) -> Option<str> {
+    let cls = block_dominant_class(cls_logits, blk)
+    if (cls == CLS_HEADER || cls == CLS_FOOTER) && !keep_furniture {
+        return .None
+    }
+    let texts_b = Vec.with_capacity<str>(blk.len())
+    let all_math = blk.len() > 0
+    for i in blk {
+        let t = texts[i]
+        if !is_whole_math(t) { all_math = false }
+        texts_b.push(t.clone())
+    }
+    if all_math {
+        let res = ""
+        for k in 0..texts_b.len() {
+            if k > 0 { res.push("\n") }
+            let tt = texts_b[k].trim()
+            res.push("$$")
+            res.push(tt[1..tt.len() - 1])
+            res.push("$$")
+        }
+        return .Some(res)
+    }
+    if cls == CLS_SECTION {
+        return .Some("## ${join_lines(texts_b)}")
+    }
+    if cls == CLS_TABLE && blk.len() > 1 {
+        let cb: Vec<Box4> = []
+        let ct: Vec<str> = []
+        for i in blk {
+            if i < cells.len() && !cells[i].is_empty() {
+                for (bx, tx) in cells[i] {
+                    cb.push(bx)
+                    ct.push(tx.clone())
+                }
+            } else {
+                cb.push(boxes[i])
+                ct.push(texts[i].clone())
+            }
+        }
+        return .Some(geo_table_html(cb, ct))
+    }
+    if cls == CLS_LIST {
+        let items: Vec<Vec<str>> = []
+        for t in texts_b {
+            if items.is_empty() || is_list_item_start(t) {
+                items.push([t.clone()])
+            } else {
+                items[items.len() - 1].push(t.clone())
+            }
+        }
+        let res = ""
+        for k in 0..items.len() {
+            if k > 0 { res.push("\n") }
+            res.push(join_lines(items[k]))
+        }
+        return .Some(res)
+    }
+    .Some(join_lines(texts_b))
+}
+
+pub fn page_markdown(
+    boxes: [Box4],
+    texts: [str],
+    order: [u64],
+    cls_logits: [f32],
+    same: [f32],
+    keep_furniture: bool,
+    cells: [Vec<(Box4, str)>],
+    pictures: [Box4],
+    tables: Map<str, str>
+) -> str {
+    let n = boxes.len()
+    let blocks = split_blocks(order, same, n)
+    let parts: Vec<str> = []
+    let part_boxes: Vec<Box4> = []
+
+    for blk in blocks {
+        let key = block_key(blk)
+        let part_opt: Option<str> = if tables.get_view(key) is .Some(html) {
+            .Some(html.to_owned())
+        } else {
+            render_block_part(blk, boxes, texts, cls_logits, keep_furniture, cells)
+        }
+        if part_opt is .Some(p) {
+            parts.push(move p)
+            let x0: f32 = 1e30f32
+            let y0: f32 = 1e30f32
+            let x1: f32 = -1e30f32
+            let y1: f32 = -1e30f32
+            for i in blk {
+                let b = boxes[i]
+                if b.x0 < x0 { x0 = b.x0 }
+                if b.y0 < y0 { y0 = b.y0 }
+                if b.x1 > x1 { x1 = b.x1 }
+                if b.y1 > y1 { y1 = b.y1 }
+            }
+            part_boxes.push(Box4 { x0, y0, x1, y1 })
+        }
+    }
+
+    if !pictures.is_empty() {
+        let slots: Vec<Vec<str>> = []
+        for _ in 0..(parts.len() + 1) { slots.push([]) }
+        for k in 0..pictures.len() {
+            let p = pictures[k]
+            let cy = 0.5f32 * (p.y0 + p.y1)
+            let at = parts.len()
+            for j in 0..part_boxes.len() {
+                let b = part_boxes[j]
+                if 0.5f32 * (b.y0 + b.y1) > cy && std.f32.min(p.x1, b.x1) > std.f32.max(p.x0, b.x0) {
+                    at = j
+                    break
+                }
+            }
+            slots[at].push("![](picture-${k})")
+        }
+        let merged: Vec<str> = []
+        for j in 0..(parts.len() + 1) {
+            for s in slots[j] { merged.push(s.clone()) }
+            if j < parts.len() { merged.push(parts[j].clone()) }
+        }
+        parts = move merged
+    }
+
+    let out = ""
+    for p in parts {
+        if p.is_empty() { continue }
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(p)
+    }
+    out
+}

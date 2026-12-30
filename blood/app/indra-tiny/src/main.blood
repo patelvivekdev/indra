@@ -1,0 +1,260 @@
+namespace indra_tiny_cli
+
+// Pure-Blood indra-tiny OCR CLI.
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: indra-tiny [OPTIONS] <IMAGE>...")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Pure-Blood indra-tiny CPU OCR engine (no Python, no ONNX Runtime, no OpenCV).")
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("Options:")
+    std.sys.Stdio.eprintln("  --model-dir DIR       Directory containing indra-tiny ONNX + meta.json files")
+    std.sys.Stdio.eprintln("                        (default: $$INDRA_TINY_DIR, ./indra-tiny, or /tmp/indra-tiny)")
+    std.sys.Stdio.eprintln("  --format FMT          Output format: md (default), text, or json")
+    std.sys.Stdio.eprintln("  --threads N           Worker thread count (default: 4)")
+    std.sys.Stdio.eprintln("  --out DIR             Write one output file per image into DIR")
+    std.sys.Stdio.eprintln("  --keep-furniture      Include Page-header / Page-footer in markdown output")
+    std.sys.Stdio.eprintln("  --words               Populate word-level bounding boxes in JSON output")
+    std.sys.Stdio.eprintln("  --no-turn             Disable automatic orientation detection (0/90/180/270)")
+    std.sys.Stdio.eprintln("  --rotation DEG        Fix page rotation (0, 90, 180, or 270)")
+    std.sys.Stdio.eprintln("  --no-adaptive         Disable high-res second detection pass for small text")
+    std.sys.Stdio.eprintln("  --timings             Print per-stage latency breakdown to stderr")
+    std.sys.Stdio.eprintln("  --bench N             Run 1 warmup + N timed iterations per image (stderr)")
+    std.sys.Stdio.eprintln("  -h, --help            Show this help message")
+}
+
+priv fn default_model_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("INDRA_TINY_DIR") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
+    if (try { std.sys.Fs.exists("indra-tiny/det.onnx")? } catch { std.sys.IoError { .. } => false }) { return "indra-tiny" }
+    if (try { std.sys.Fs.exists("/tmp/indra-tiny/det.onnx")? } catch { std.sys.IoError { .. } => false }) { return "/tmp/indra-tiny" }
+    "indra-tiny"
+}
+
+priv fn parse_u64_arg(s: str, flag: str) -> u64 fails { indra_tiny.Error } {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => { fail indra_tiny.err("invalid integer for ${flag}: ${s}") }
+        std.Overflow { .. } => { fail indra_tiny.err("integer overflow for ${flag}: ${s}") }
+    }
+}
+
+priv fn parse_i64_arg(s: str, flag: str) -> i64 fails { indra_tiny.Error } {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } => { fail indra_tiny.err("invalid integer for ${flag}: ${s}") }
+        std.Overflow { .. } => { fail indra_tiny.err("integer overflow for ${flag}: ${s}") }
+    }
+}
+
+priv fn fmt_ms(v: f64) -> str {
+    let r = indra_tiny.round_f64_2(v)
+    "${r}"
+}
+
+priv fn file_stem_of(p: str, fallback: str) -> str {
+    let start: u64 = 0
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == 47u8 || b == 92u8 { start = i + 1 }
+    }
+    let name = p[start..p.len()]
+    let end = name.len()
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == 46u8 {
+            if i > 0 { end = i }
+            break
+        }
+    }
+    let stem = name[0..end]
+    if stem.is_empty() { fallback.clone() } else { stem.clone() }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { indra_tiny.Error, std.sys.IoError } {
+    let args: Vec<str> = []
+    let ai: u64 = 0
+    while true {
+        if std.sys.Env.arg(ai) is .Some(a) {
+            args.push(a)
+            ai += 1
+        } else { break }
+    }
+    let model_dir = ""
+    let fmt = "md"
+    let out_dir = ""
+    let threads: u64 = 4
+    let show_timings = false
+    let bench_iters: u64 = 0
+    let opts = indra_tiny.OcrOptions {}
+    let images: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            print_usage()
+            return 0u8
+        } else if a == "--model-dir" {
+            if i + 1 >= args.len() { fail indra_tiny.err("--model-dir requires a path") }
+            model_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--format" {
+            if i + 1 >= args.len() { fail indra_tiny.err("--format requires md|text|json") }
+            fmt = args[i + 1].clone()
+            if fmt != "md" && fmt != "text" && fmt != "json" {
+                fail indra_tiny.err("unsupported format '${fmt}' (expected md, text, or json)")
+            }
+            i += 2
+        } else if a == "--out" {
+            if i + 1 >= args.len() { fail indra_tiny.err("--out requires a directory path") }
+            out_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--threads" {
+            if i + 1 >= args.len() { fail indra_tiny.err("--threads requires an integer") }
+            threads = parse_u64_arg(args[i + 1], "--threads")?
+            i += 2
+        } else if a == "--rotation" {
+            if i + 1 >= args.len() { fail indra_tiny.err("--rotation requires 0|90|180|270") }
+            opts.has_fixed_rotation = true
+            opts.fixed_rotation = parse_i64_arg(args[i + 1], "--rotation")?
+            i += 2
+        } else if a == "--bench" {
+            if i + 1 >= args.len() { fail indra_tiny.err("--bench requires an iteration count") }
+            bench_iters = parse_u64_arg(args[i + 1], "--bench")?
+            i += 2
+        } else if a == "--keep-furniture" {
+            opts.furniture = true
+            i += 1
+        } else if a == "--words" {
+            opts.words = true
+            i += 1
+        } else if a == "--no-turn" {
+            opts.turn = false
+            i += 1
+        } else if a == "--no-adaptive" {
+            opts.adaptive = false
+            i += 1
+        } else if a == "--timings" {
+            show_timings = true
+            i += 1
+        } else if a.starts_with("-") {
+            fail indra_tiny.err("unknown option: ${a}")
+        } else {
+            images.push(a.clone())
+            i += 1
+        }
+    }
+
+    if images.is_empty() {
+        print_usage()
+        return 2u8
+    }
+
+    if model_dir.is_empty() {
+        model_dir = default_model_dir()
+    }
+
+    let t_load0 = std.sys.Clock.now()
+    let eng = indra_tiny.IndraTiny.load(model_dir, threads)?
+    let load_ms = (std.sys.Clock.now() - t_load0).to_f64() / 1_000_000.0
+    if show_timings || bench_iters > 0 {
+        std.sys.Stdio.eprintln("loaded indra-tiny from ${model_dir} in ${fmt_ms(load_ms)} ms (threads=${threads})")
+    }
+
+    if !out_dir.is_empty() {
+        std.sys.Fs.make_dir_all(out_dir)?
+    }
+
+    let ext = if fmt == "json" { ".json" } else if fmt == "text" { ".txt" } else { ".md" }
+
+    for idx in 0..images.len() {
+        let img_path = images[idx]
+        let t_dec0 = std.sys.Clock.now()
+        let gray = indra_tiny.load_gray(img_path)?
+        let dec_ms = (std.sys.Clock.now() - t_dec0).to_f64() / 1_000_000.0
+
+        let page = eng.ocr_gray(gray, opts)?
+        let tm = page.timings
+
+        if bench_iters > 0 {
+            let sum_tot = 0.0
+            let sum_ori = 0.0
+            let sum_det = 0.0
+            let sum_rec = 0.0
+            let sum_ord = 0.0
+            let sum_tbl = 0.0
+            for _ in 0..bench_iters {
+                let bp = eng.ocr_gray(gray, opts)?
+                sum_tot += bp.timings.total_ms
+                sum_ori += bp.timings.orient_ms
+                sum_det += bp.timings.det_ms
+                sum_rec += bp.timings.rec_ms
+                sum_ord += bp.timings.order_ms
+                sum_tbl += bp.timings.table_ms
+            }
+            let d = bench_iters.to_f64()
+            let t_tot = fmt_ms(sum_tot / d)
+            let t_ori = fmt_ms(sum_ori / d)
+            let t_det = fmt_ms(sum_det / d)
+            let t_rec = fmt_ms(sum_rec / d)
+            let t_ord = fmt_ms(sum_ord / d)
+            let t_tbl = fmt_ms(sum_tbl / d)
+            let t_dec = fmt_ms(dec_ms)
+            std.sys.Stdio.eprintln("${img_path}: warm(${bench_iters}x) total=${t_tot}ms (orient=${t_ori}, det=${t_det}, rec=${t_rec}, order=${t_ord}, table=${t_tbl}) decode=${t_dec}ms lines=${page.lines.len()} blocks=${page.blocks.len()} rot=${page.rotation} skew=${page.skew}")
+        } else if show_timings {
+            let t_tot = fmt_ms(tm.total_ms)
+            let t_ori = fmt_ms(tm.orient_ms)
+            let t_det = fmt_ms(tm.det_ms)
+            let t_rec = fmt_ms(tm.rec_ms)
+            let t_ord = fmt_ms(tm.order_ms)
+            let t_tbl = fmt_ms(tm.table_ms)
+            let t_dec = fmt_ms(dec_ms)
+            std.sys.Stdio.eprintln("${img_path}: total=${t_tot}ms (orient=${t_ori}, det=${t_det}, rec=${t_rec}, order=${t_ord}, table=${t_tbl}) decode=${t_dec}ms lines=${page.lines.len()} blocks=${page.blocks.len()} rot=${page.rotation} skew=${page.skew}")
+        }
+
+        let content = if fmt == "json" {
+            indra_tiny.page_to_json(page)
+        } else if fmt == "text" {
+            page.text()
+        } else {
+            page.markdown.clone()
+        }
+
+        if !out_dir.is_empty() {
+            let base = file_stem_of(img_path, "page_${idx}")
+            let dst = std.path.join(out_dir, "${base}${ext}")
+            // Match the Python CLI: one output file ends with a newline.
+            let body = "${content}\n"
+            std.sys.Fs.write(dst, std.bytes.of_str(body))?
+        } else {
+            if images.len() > 1 {
+                if idx > 0 { std.sys.Stdio.write_out("\n")? }
+                std.sys.Stdio.write_out("<!-- ${img_path} -->\n")?
+            }
+            std.sys.Stdio.write_out("${content}\n")?
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run_cli()?
+        } catch {
+            indra_tiny.Error { message } => {
+                std.sys.Stdio.eprintln("error: ${message}")
+                1u8
+            }
+            std.sys.IoError { kind, path, .. } => {
+                std.sys.Stdio.eprintln("error: I/O failure (${kind}) on ${path}")
+                1u8
+            }
+        }
+    }
+}

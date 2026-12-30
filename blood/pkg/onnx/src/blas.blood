@@ -1,0 +1,1540 @@
+namespace indra_onnx
+
+// High-performance pure-Blood f32 SIMD (AVX2/FMA) SGEMM and Conv kernels.
+// Uses std.simd.f32x8 (8x f32 = 256-bit YMM registers) with L1-packed panels
+// and multi-threading via std.tasks.par_for_chunks_mut.
+
+@inline(always)
+pub fn act_scalar(x: f32, act: Act) -> f32 {
+    match act {
+        .None => x
+        .Relu => if x > 0.0f32 { x } else { 0.0f32 }
+        .HardSwish => {
+            let t = std.f32.clamp(x + 3.0f32, 0.0f32, 6.0f32)
+            x * t * (1.0f32 / 6.0f32)
+        }
+        .SiLU => x / (1.0f32 + std.f32.exp(-x))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn exp_vec8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let xc = std.simd.f32x8.clamp(x, -87.33654f32, 88.72284f32)
+    let log2e = std.simd.f32x8.splat(1.4426950408889634f32)
+    let shift = std.simd.f32x8.splat(128.5f32)
+    let ki_pos = std.simd.f32x8.to_i32(std.simd.f32x8.fma(xc, log2e, shift))
+    let ki = std.simd.i32x8.wrapping_sub(ki_pos, std.simd.i32x8.splat(128i32))
+    let kf = std.simd.i32x8.to_f32(ki)
+    let r = std.simd.f32x8.fma(kf, std.simd.f32x8.splat(-0.693359375f32), xc)
+    let r = std.simd.f32x8.fma(kf, std.simd.f32x8.splat(2.1219444e-4f32), r)
+    let p = std.simd.f32x8.splat(0.008333334f32)
+    let p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041666668f32))
+    let p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666667f32))
+    let p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.5f32))
+    let p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
+    let p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
+    // wrapping keeps the exponent rebuild from trapping on every lane
+    let ka = std.simd.i32x8.to_array(ki)
+    let pow2 = std.simd.f32x8.from_array([
+        std.f32.from_bits(((ka[0] + 127i32) << 23i32).to_u32())
+        std.f32.from_bits(((ka[1] + 127i32) << 23i32).to_u32())
+        std.f32.from_bits(((ka[2] + 127i32) << 23i32).to_u32())
+        std.f32.from_bits(((ka[3] + 127i32) << 23i32).to_u32())
+        std.f32.from_bits(((ka[4] + 127i32) << 23i32).to_u32())
+        std.f32.from_bits(((ka[5] + 127i32) << 23i32).to_u32())
+        std.f32.from_bits(((ka[6] + 127i32) << 23i32).to_u32())
+        std.f32.from_bits(((ka[7] + 127i32) << 23i32).to_u32())
+    ])
+    std.simd.f32x8.mul(p, pow2)
+}
+
+@inline(always)
+pub fn sigmoid_vec8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0f32)
+    let e = exp_vec8(std.simd.f32x8.neg(x))
+    std.simd.f32x8.div(one, std.simd.f32x8.add(one, e))
+}
+
+@inline(always)
+pub fn softplus_vec8(x: simd<f32, 8>) -> simd<f32, 8> {
+    // softplus(x) = max(x, 0) + ln(1 + exp(-|x|))
+    // For t = exp(-|x|) in [0, 1], u = t / (2 + t) in [0, 1/3],
+    // ln(1 + t) = 2 * u * (1 + u^2/3 + u^4/5 + u^6/7 + u^8/9) (< 1e-7 max error)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let m = std.simd.f32x8.max(x, zero)
+    let t = exp_vec8(std.simd.f32x8.neg(std.simd.f32x8.abs(x)))
+    let u = std.simd.f32x8.div(t, std.simd.f32x8.add(std.simd.f32x8.splat(2.0f32), t))
+    let u2 = std.simd.f32x8.mul(u, u)
+    let q = std.simd.f32x8.splat(1.0f32 / 9.0f32)
+    let q = std.simd.f32x8.fma(q, u2, std.simd.f32x8.splat(1.0f32 / 7.0f32))
+    let q = std.simd.f32x8.fma(q, u2, std.simd.f32x8.splat(1.0f32 / 5.0f32))
+    let q = std.simd.f32x8.fma(q, u2, std.simd.f32x8.splat(1.0f32 / 3.0f32))
+    let q = std.simd.f32x8.fma(q, u2, std.simd.f32x8.splat(1.0f32))
+    std.simd.f32x8.fma(std.simd.f32x8.mul(std.simd.f32x8.splat(2.0f32), u), q, m)
+}
+
+@inline(always)
+pub fn erf_vec8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let ax = std.simd.f32x8.abs(x)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let t = std.simd.f32x8.div(one, std.simd.f32x8.fma(std.simd.f32x8.splat(0.3275911f32), ax, one))
+    let p = std.simd.f32x8.splat(1.061405429f32)
+    let p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(-1.453152027f32))
+    let p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(1.421413741f32))
+    let p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(-0.284496736f32))
+    let p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.254829592f32))
+    let e = exp_vec8(std.simd.f32x8.neg(std.simd.f32x8.mul(ax, ax)))
+    let y = std.simd.f32x8.sub(one, std.simd.f32x8.mul(std.simd.f32x8.mul(p, t), e))
+    // Restore sign via sign(x): copy sign of x onto y
+    let xa = std.simd.f32x8.to_array(x)
+    let ya = std.simd.f32x8.to_array(y)
+    std.simd.f32x8.from_array([
+        if xa[0] < 0.0f32 { -ya[0] } else { ya[0] }
+        if xa[1] < 0.0f32 { -ya[1] } else { ya[1] }
+        if xa[2] < 0.0f32 { -ya[2] } else { ya[2] }
+        if xa[3] < 0.0f32 { -ya[3] } else { ya[3] }
+        if xa[4] < 0.0f32 { -ya[4] } else { ya[4] }
+        if xa[5] < 0.0f32 { -ya[5] } else { ya[5] }
+        if xa[6] < 0.0f32 { -ya[6] } else { ya[6] }
+        if xa[7] < 0.0f32 { -ya[7] } else { ya[7] }
+    ])
+}
+
+@inline(always)
+pub fn act_vec8(v: simd<f32, 8>, act: Act) -> simd<f32, 8> {
+    match act {
+        .None => v
+        .Relu => std.simd.f32x8.max(v, std.simd.f32x8.splat(0.0f32))
+        .HardSwish => {
+            let three = std.simd.f32x8.splat(3.0f32)
+            let sixth = std.simd.f32x8.splat(1.0f32 / 6.0f32)
+            let t = std.simd.f32x8.clamp(std.simd.f32x8.add(v, three), 0.0f32, 6.0f32)
+            std.simd.f32x8.mul(std.simd.f32x8.mul(v, t), sixth)
+        }
+        .SiLU => std.simd.f32x8.mul(v, sigmoid_vec8(v))
+    }
+}
+
+// 4x16 AVX2+FMA micro-kernel with fused bias init (first_k) and fused act (last_k).
+// Reads packed B [kc, 16] with stride 16.
+@overflow(wrap)
+@inline(always)
+priv fn micro_4x16(
+    a: [f32],
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    bp: [f32],
+    b_stride: u64,
+    b_off: u64,
+    kc: u64,
+    mut c: [f32],
+    c0: u64,
+    c1: u64,
+    c2: u64,
+    c3: u64,
+    b0_val: f32,
+    b1_val: f32,
+    b2_val: f32,
+    b3_val: f32,
+    first_k: bool,
+    last_k: bool,
+    act: Act
+) {
+    let c00 = if first_k { std.simd.f32x8.splat(b0_val) } else { std.simd.f32x8.load_slice(c, c0) }
+    let c01 = if first_k { std.simd.f32x8.splat(b0_val) } else { std.simd.f32x8.load_slice(c, c0 + 8) }
+    let c10 = if first_k { std.simd.f32x8.splat(b1_val) } else { std.simd.f32x8.load_slice(c, c1) }
+    let c11 = if first_k { std.simd.f32x8.splat(b1_val) } else { std.simd.f32x8.load_slice(c, c1 + 8) }
+    let c20 = if first_k { std.simd.f32x8.splat(b2_val) } else { std.simd.f32x8.load_slice(c, c2) }
+    let c21 = if first_k { std.simd.f32x8.splat(b2_val) } else { std.simd.f32x8.load_slice(c, c2 + 8) }
+    let c30 = if first_k { std.simd.f32x8.splat(b3_val) } else { std.simd.f32x8.load_slice(c, c3) }
+    let c31 = if first_k { std.simd.f32x8.splat(b3_val) } else { std.simd.f32x8.load_slice(c, c3 + 8) }
+
+    let p = b_off
+    for kk in 0..kc {
+        let bv0 = std.simd.f32x8.load_slice(bp, p)
+        let bv1 = std.simd.f32x8.load_slice(bp, p + 8)
+        let va0 = std.simd.f32x8.splat(a[a0 + kk])
+        c00 = std.simd.f32x8.fma(va0, bv0, c00)
+        c01 = std.simd.f32x8.fma(va0, bv1, c01)
+        let va1 = std.simd.f32x8.splat(a[a1 + kk])
+        c10 = std.simd.f32x8.fma(va1, bv0, c10)
+        c11 = std.simd.f32x8.fma(va1, bv1, c11)
+        let va2 = std.simd.f32x8.splat(a[a2 + kk])
+        c20 = std.simd.f32x8.fma(va2, bv0, c20)
+        c21 = std.simd.f32x8.fma(va2, bv1, c21)
+        let va3 = std.simd.f32x8.splat(a[a3 + kk])
+        c30 = std.simd.f32x8.fma(va3, bv0, c30)
+        c31 = std.simd.f32x8.fma(va3, bv1, c31)
+        p += b_stride
+    }
+
+    if last_k && !(act is .None) {
+        std.simd.f32x8.store_slice(act_vec8(c00, act), mut c, c0)
+        std.simd.f32x8.store_slice(act_vec8(c01, act), mut c, c0 + 8)
+        std.simd.f32x8.store_slice(act_vec8(c10, act), mut c, c1)
+        std.simd.f32x8.store_slice(act_vec8(c11, act), mut c, c1 + 8)
+        std.simd.f32x8.store_slice(act_vec8(c20, act), mut c, c2)
+        std.simd.f32x8.store_slice(act_vec8(c21, act), mut c, c2 + 8)
+        std.simd.f32x8.store_slice(act_vec8(c30, act), mut c, c3)
+        std.simd.f32x8.store_slice(act_vec8(c31, act), mut c, c3 + 8)
+    } else {
+        std.simd.f32x8.store_slice(c00, mut c, c0)
+        std.simd.f32x8.store_slice(c01, mut c, c0 + 8)
+        std.simd.f32x8.store_slice(c10, mut c, c1)
+        std.simd.f32x8.store_slice(c11, mut c, c1 + 8)
+        std.simd.f32x8.store_slice(c20, mut c, c2)
+        std.simd.f32x8.store_slice(c21, mut c, c2 + 8)
+        std.simd.f32x8.store_slice(c30, mut c, c3)
+        std.simd.f32x8.store_slice(c31, mut c, c3 + 8)
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn micro_1x16(
+    a: [f32],
+    a0: u64,
+    bp: [f32],
+    b_stride: u64,
+    b_off: u64,
+    kc: u64,
+    mut c: [f32],
+    c0: u64,
+    b0_val: f32,
+    first_k: bool,
+    last_k: bool,
+    act: Act
+) {
+    let c00 = if first_k { std.simd.f32x8.splat(b0_val) } else { std.simd.f32x8.load_slice(c, c0) }
+    let c01 = if first_k { std.simd.f32x8.splat(b0_val) } else { std.simd.f32x8.load_slice(c, c0 + 8) }
+    let p = b_off
+    for kk in 0..kc {
+        let bv0 = std.simd.f32x8.load_slice(bp, p)
+        let bv1 = std.simd.f32x8.load_slice(bp, p + 8)
+        let va0 = std.simd.f32x8.splat(a[a0 + kk])
+        c00 = std.simd.f32x8.fma(va0, bv0, c00)
+        c01 = std.simd.f32x8.fma(va0, bv1, c01)
+        p += b_stride
+    }
+    if last_k && !(act is .None) {
+        std.simd.f32x8.store_slice(act_vec8(c00, act), mut c, c0)
+        std.simd.f32x8.store_slice(act_vec8(c01, act), mut c, c0 + 8)
+    } else {
+        std.simd.f32x8.store_slice(c00, mut c, c0)
+        std.simd.f32x8.store_slice(c01, mut c, c0 + 8)
+    }
+}
+
+// Pack B[k0..k0+kc, j0..j0+nr] (row-major [k, n]) into [kc, 16] zero-padded.
+@overflow(wrap)
+priv fn pack_b_strip(b: [f32], n: u64, k0: u64, kc: u64, j0: u64, nr: u64, mut bp: [f32]) {
+    let p: u64 = 0
+    if nr == 16 {
+        for kk in 0..kc {
+            let src = (k0 + kk) * n + j0
+            let v0 = std.simd.f32x8.load_slice(b, src)
+            let v1 = std.simd.f32x8.load_slice(b, src + 8)
+            std.simd.f32x8.store_slice(v0, mut bp, p)
+            std.simd.f32x8.store_slice(v1, mut bp, p + 8)
+            p += 16
+        }
+    } else {
+        for kk in 0..kc {
+            let src = (k0 + kk) * n + j0
+            for j in 0..nr {
+                bp[p + j] = b[src + j]
+            }
+            for j in nr..16 {
+                bp[p + j] = 0.0f32
+            }
+            p += 16
+        }
+    }
+}
+
+// Attention QK is C[m, n] = A[m, 12] @ B[12, n]. Four rows share each B load.
+@overflow(wrap)
+priv fn sgemm_qk12_rows(
+    a: [f32],
+    a_row0: u64,
+    m_rows: u64,
+    b: [f32],
+    n: u64,
+    mut c: [f32]
+) requires n >= 16 && a_row0 + m_rows <= a.len() / 12 && b.len() >= 12 * n && c.len() / n >= m_rows {
+    let b0 = b[0 * n..1 * n]
+    let b1 = b[1 * n..2 * n]
+    let b2 = b[2 * n..3 * n]
+    let b3 = b[3 * n..4 * n]
+    let b4 = b[4 * n..5 * n]
+    let b5 = b[5 * n..6 * n]
+    let b6 = b[6 * n..7 * n]
+    let b7 = b[7 * n..8 * n]
+    let b8 = b[8 * n..9 * n]
+    let b9 = b[9 * n..10 * n]
+    let b10 = b[10 * n..11 * n]
+    let b11 = b[11 * n..12 * n]
+    let r: u64 = 0
+    while r + 4 <= m_rows {
+        let a0 = (a_row0 + r) * 12
+        let ar0 = a[a0..a0 + 12]
+        let ar1 = a[a0 + 12..a0 + 24]
+        let ar2 = a[a0 + 24..a0 + 36]
+        let ar3 = a[a0 + 36..a0 + 48]
+        let c0 = r * n
+        let j: u64 = 0
+        while j + 16 <= n {
+            let c00 = std.simd.f32x8.splat(0.0f32)
+            let c01 = std.simd.f32x8.splat(0.0f32)
+            let c10 = std.simd.f32x8.splat(0.0f32)
+            let c11 = std.simd.f32x8.splat(0.0f32)
+            let c20 = std.simd.f32x8.splat(0.0f32)
+            let c21 = std.simd.f32x8.splat(0.0f32)
+            let c30 = std.simd.f32x8.splat(0.0f32)
+            let c31 = std.simd.f32x8.splat(0.0f32)
+                let bv0 = std.simd.f32x8.load_slice(b0, j)
+                let bv1 = std.simd.f32x8.load_slice(b0, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[0])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[0])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[0])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[0])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b1, j)
+                let bv1 = std.simd.f32x8.load_slice(b1, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[1])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[1])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[1])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[1])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b2, j)
+                let bv1 = std.simd.f32x8.load_slice(b2, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[2])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[2])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[2])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[2])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b3, j)
+                let bv1 = std.simd.f32x8.load_slice(b3, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[3])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[3])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[3])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[3])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b4, j)
+                let bv1 = std.simd.f32x8.load_slice(b4, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[4])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[4])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[4])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[4])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b5, j)
+                let bv1 = std.simd.f32x8.load_slice(b5, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[5])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[5])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[5])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[5])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b6, j)
+                let bv1 = std.simd.f32x8.load_slice(b6, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[6])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[6])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[6])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[6])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b7, j)
+                let bv1 = std.simd.f32x8.load_slice(b7, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[7])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[7])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[7])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[7])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b8, j)
+                let bv1 = std.simd.f32x8.load_slice(b8, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[8])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[8])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[8])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[8])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b9, j)
+                let bv1 = std.simd.f32x8.load_slice(b9, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[9])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[9])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[9])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[9])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b10, j)
+                let bv1 = std.simd.f32x8.load_slice(b10, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[10])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[10])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[10])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[10])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+                let bv0 = std.simd.f32x8.load_slice(b11, j)
+                let bv1 = std.simd.f32x8.load_slice(b11, j + 8)
+                let va0 = std.simd.f32x8.splat(ar0[11])
+                c00 = std.simd.f32x8.fma(va0, bv0, c00)
+                c01 = std.simd.f32x8.fma(va0, bv1, c01)
+                let va1 = std.simd.f32x8.splat(ar1[11])
+                c10 = std.simd.f32x8.fma(va1, bv0, c10)
+                c11 = std.simd.f32x8.fma(va1, bv1, c11)
+                let va2 = std.simd.f32x8.splat(ar2[11])
+                c20 = std.simd.f32x8.fma(va2, bv0, c20)
+                c21 = std.simd.f32x8.fma(va2, bv1, c21)
+                let va3 = std.simd.f32x8.splat(ar3[11])
+                c30 = std.simd.f32x8.fma(va3, bv0, c30)
+                c31 = std.simd.f32x8.fma(va3, bv1, c31)
+            std.simd.f32x8.store_slice(c00, mut c, c0 + j)
+            std.simd.f32x8.store_slice(c01, mut c, c0 + j + 8)
+            std.simd.f32x8.store_slice(c10, mut c, c0 + n + j)
+            std.simd.f32x8.store_slice(c11, mut c, c0 + n + j + 8)
+            std.simd.f32x8.store_slice(c20, mut c, c0 + 2 * n + j)
+            std.simd.f32x8.store_slice(c21, mut c, c0 + 2 * n + j + 8)
+            std.simd.f32x8.store_slice(c30, mut c, c0 + 3 * n + j)
+            std.simd.f32x8.store_slice(c31, mut c, c0 + 3 * n + j + 8)
+            j += 16
+        }
+        while j + 8 <= n {
+            let c00 = std.simd.f32x8.splat(0.0f32)
+            let c10 = std.simd.f32x8.splat(0.0f32)
+            let c20 = std.simd.f32x8.splat(0.0f32)
+            let c30 = std.simd.f32x8.splat(0.0f32)
+            for kk in 0..12u64 {
+                let bv = std.simd.f32x8.load_slice(b, kk * n + j)
+                c00 = std.simd.f32x8.fma(std.simd.f32x8.splat(ar0[kk]), bv, c00)
+                c10 = std.simd.f32x8.fma(std.simd.f32x8.splat(ar1[kk]), bv, c10)
+                c20 = std.simd.f32x8.fma(std.simd.f32x8.splat(ar2[kk]), bv, c20)
+                c30 = std.simd.f32x8.fma(std.simd.f32x8.splat(ar3[kk]), bv, c30)
+            }
+            std.simd.f32x8.store_slice(c00, mut c, c0 + j)
+            std.simd.f32x8.store_slice(c10, mut c, c0 + n + j)
+            std.simd.f32x8.store_slice(c20, mut c, c0 + 2 * n + j)
+            std.simd.f32x8.store_slice(c30, mut c, c0 + 3 * n + j)
+            j += 8
+        }
+        while j < n {
+            for dr in 0..4u64 {
+                let arow = if dr == 0 { ar0 } else if dr == 1 { ar1 } else if dr == 2 { ar2 } else { ar3 }
+                let sum: f32 = 0.0f32
+                for kk in 0..12u64 { sum = std.f32.fma(arow[kk], b[kk * n + j], sum) }
+                c[c0 + dr * n + j] = sum
+            }
+            j += 1
+        }
+        r += 4
+    }
+    while r < m_rows {
+        let arow = a[(a_row0 + r) * 12..(a_row0 + r) * 12 + 12]
+        let cb = r * n
+        let j: u64 = 0
+        while j + 8 <= n {
+            let acc = std.simd.f32x8.splat(0.0f32)
+            for kk in 0..12u64 {
+                acc = std.simd.f32x8.fma(std.simd.f32x8.splat(arow[kk]), std.simd.f32x8.load_slice(b, kk * n + j), acc)
+            }
+            std.simd.f32x8.store_slice(acc, mut c, cb + j)
+            j += 8
+        }
+        while j < n {
+            let sum: f32 = 0.0f32
+            for kk in 0..12u64 { sum = std.f32.fma(arow[kk], b[kk * n + j], sum) }
+            c[cb + j] = sum
+            j += 1
+        }
+        r += 1
+    }
+}
+
+// C[m_rows, n] = A[m_rows, k] @ B[k, n] for a short reduction and a wide output.
+// Streams each B row and accumulates across n, which matches QK attention.
+@overflow(wrap)
+priv fn sgemm_small_k_rows(
+    a: [f32],
+    a_row0: u64,
+    m_rows: u64,
+    b: [f32],
+    k: u64,
+    n: u64,
+    mut c: [f32]
+) requires k > 0 && n > 0 && a_row0 + m_rows <= a.len() / k && b.len() / n >= k && c.len() / n >= m_rows {
+    for r in 0..m_rows {
+        let ab = (a_row0 + r) * k
+        let cb = r * n
+        let j: u64 = 0
+        while j + 16 <= n {
+            let acc0 = std.simd.f32x8.splat(0.0f32)
+            let acc1 = std.simd.f32x8.splat(0.0f32)
+            for kk in 0..k {
+                let va = std.simd.f32x8.splat(a[ab + kk])
+                let bb = kk * n + j
+                acc0 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, bb), acc0)
+                acc1 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, bb + 8), acc1)
+            }
+            std.simd.f32x8.store_slice(acc0, mut c, cb + j)
+            std.simd.f32x8.store_slice(acc1, mut c, cb + j + 8)
+            j += 16
+        }
+        while j + 8 <= n {
+            let acc = std.simd.f32x8.splat(0.0f32)
+            for kk in 0..k {
+                let va = std.simd.f32x8.splat(a[ab + kk])
+                acc = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(b, kk * n + j), acc)
+            }
+            std.simd.f32x8.store_slice(acc, mut c, cb + j)
+            j += 8
+        }
+        while j < n {
+            let sum: f32 = 0.0f32
+            for kk in 0..k { sum = std.f32.fma(a[ab + kk], b[kk * n + j], sum) }
+            c[cb + j] = sum
+            j += 1
+        }
+    }
+}
+
+// C[m_rows, n] = A[m_rows, k] @ B[k, n] for a short output width.
+// Transposes B once, then dots each output with SIMD across k. Matches AV attention.
+@overflow(wrap)
+priv fn sgemm_small_n_rows(
+    a: [f32],
+    a_row0: u64,
+    m_rows: u64,
+    b: [f32],
+    k: u64,
+    n: u64,
+    mut c: [f32]
+) requires k > 0 && n > 0 && n <= 16 && a_row0 + m_rows <= a.len() / k && b.len() / n >= k && c.len() / n >= m_rows {
+    // Pad each B row to 16 so a 4-row tile can keep C in registers across k.
+    let bp = Vec.filled(k * 16, 0.0f32)
+    for kk in 0..k {
+        let src = kk * n
+        let dst = kk * 16
+        for j in 0..n { bp[dst + j] = b[src + j] }
+    }
+    let r: u64 = 0
+    while r + 4 <= m_rows {
+        let a0 = (a_row0 + r) * k
+        let a1 = a0 + k
+        let a2 = a1 + k
+        let a3 = a2 + k
+        let c00 = std.simd.f32x8.splat(0.0f32)
+        let c01 = std.simd.f32x8.splat(0.0f32)
+        let c10 = std.simd.f32x8.splat(0.0f32)
+        let c11 = std.simd.f32x8.splat(0.0f32)
+        let c20 = std.simd.f32x8.splat(0.0f32)
+        let c21 = std.simd.f32x8.splat(0.0f32)
+        let c30 = std.simd.f32x8.splat(0.0f32)
+        let c31 = std.simd.f32x8.splat(0.0f32)
+        let ar0 = a[a0..a0 + k]
+        let ar1 = a[a1..a1 + k]
+        let ar2 = a[a2..a2 + k]
+        let ar3 = a[a3..a3 + k]
+        for kk in 0..k {
+            let bb = kk * 16
+            let bv0 = std.simd.f32x8.load_slice(bp, bb)
+            let bv1 = std.simd.f32x8.load_slice(bp, bb + 8)
+            let va0 = std.simd.f32x8.splat(ar0[kk])
+            c00 = std.simd.f32x8.fma(va0, bv0, c00)
+            c01 = std.simd.f32x8.fma(va0, bv1, c01)
+            let va1 = std.simd.f32x8.splat(ar1[kk])
+            c10 = std.simd.f32x8.fma(va1, bv0, c10)
+            c11 = std.simd.f32x8.fma(va1, bv1, c11)
+            let va2 = std.simd.f32x8.splat(ar2[kk])
+            c20 = std.simd.f32x8.fma(va2, bv0, c20)
+            c21 = std.simd.f32x8.fma(va2, bv1, c21)
+            let va3 = std.simd.f32x8.splat(ar3[kk])
+            c30 = std.simd.f32x8.fma(va3, bv0, c30)
+            c31 = std.simd.f32x8.fma(va3, bv1, c31)
+        }
+        store_n_row(c00, c01, n, mut c, r * n)
+        store_n_row(c10, c11, n, mut c, (r + 1) * n)
+        store_n_row(c20, c21, n, mut c, (r + 2) * n)
+        store_n_row(c30, c31, n, mut c, (r + 3) * n)
+        r += 4
+    }
+    while r < m_rows {
+        let ab = (a_row0 + r) * k
+        let acc0 = std.simd.f32x8.splat(0.0f32)
+        let acc1 = std.simd.f32x8.splat(0.0f32)
+        let arow = a[ab..ab + k]
+        for kk in 0..k {
+            let va = std.simd.f32x8.splat(arow[kk])
+            let bb = kk * 16
+            acc0 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(bp, bb), acc0)
+            acc1 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(bp, bb + 8), acc1)
+        }
+        store_n_row(acc0, acc1, n, mut c, r * n)
+        r += 1
+    }
+}
+
+// Attention AV is C[m, 12] = A[m, k] @ B[k, 12]. The fixed width lets the
+// inner loop keep four rows in registers and store a 12-wide tail directly.
+@overflow(wrap)
+priv fn sgemm_av12_rows(
+    a: [f32],
+    a_row0: u64,
+    m_rows: u64,
+    b: [f32],
+    k: u64,
+    mut c: [f32]
+) requires k > 0 && a_row0 + m_rows <= a.len() / k && b.len() / 12 >= k && c.len() / 12 >= m_rows {
+    let bp = Vec.filled(k * 16, 0.0f32)
+    for kk in 0..k {
+        let src = kk * 12
+        let dst = kk * 16
+        bp[dst] = b[src]
+        bp[dst + 1] = b[src + 1]
+        bp[dst + 2] = b[src + 2]
+        bp[dst + 3] = b[src + 3]
+        bp[dst + 4] = b[src + 4]
+        bp[dst + 5] = b[src + 5]
+        bp[dst + 6] = b[src + 6]
+        bp[dst + 7] = b[src + 7]
+        bp[dst + 8] = b[src + 8]
+        bp[dst + 9] = b[src + 9]
+        bp[dst + 10] = b[src + 10]
+        bp[dst + 11] = b[src + 11]
+    }
+    let r: u64 = 0
+    while r + 4 <= m_rows {
+        let a0 = (a_row0 + r) * k
+        let c00 = std.simd.f32x8.splat(0.0f32)
+        let c01 = std.simd.f32x8.splat(0.0f32)
+        let c10 = std.simd.f32x8.splat(0.0f32)
+        let c11 = std.simd.f32x8.splat(0.0f32)
+        let c20 = std.simd.f32x8.splat(0.0f32)
+        let c21 = std.simd.f32x8.splat(0.0f32)
+        let c30 = std.simd.f32x8.splat(0.0f32)
+        let c31 = std.simd.f32x8.splat(0.0f32)
+        let ar0 = a[a0..a0 + k]
+        let ar1 = a[a0 + k..a0 + 2 * k]
+        let ar2 = a[a0 + 2 * k..a0 + 3 * k]
+        let ar3 = a[a0 + 3 * k..a0 + 4 * k]
+        for kk in 0..k {
+            let bb = kk * 16
+            let bv0 = std.simd.f32x8.load_slice(bp, bb)
+            let bv1 = std.simd.f32x8.load_slice(bp, bb + 8)
+            let va0 = std.simd.f32x8.splat(ar0[kk])
+            c00 = std.simd.f32x8.fma(va0, bv0, c00)
+            c01 = std.simd.f32x8.fma(va0, bv1, c01)
+            let va1 = std.simd.f32x8.splat(ar1[kk])
+            c10 = std.simd.f32x8.fma(va1, bv0, c10)
+            c11 = std.simd.f32x8.fma(va1, bv1, c11)
+            let va2 = std.simd.f32x8.splat(ar2[kk])
+            c20 = std.simd.f32x8.fma(va2, bv0, c20)
+            c21 = std.simd.f32x8.fma(va2, bv1, c21)
+            let va3 = std.simd.f32x8.splat(ar3[kk])
+            c30 = std.simd.f32x8.fma(va3, bv0, c30)
+            c31 = std.simd.f32x8.fma(va3, bv1, c31)
+        }
+        store_av12(c00, c01, mut c, r * 12)
+        store_av12(c10, c11, mut c, (r + 1) * 12)
+        store_av12(c20, c21, mut c, (r + 2) * 12)
+        store_av12(c30, c31, mut c, (r + 3) * 12)
+        r += 4
+    }
+    while r < m_rows {
+        let ab = (a_row0 + r) * k
+        let acc0 = std.simd.f32x8.splat(0.0f32)
+        let acc1 = std.simd.f32x8.splat(0.0f32)
+        let arow = a[ab..ab + k]
+        for kk in 0..k {
+            let va = std.simd.f32x8.splat(arow[kk])
+            let bb = kk * 16
+            acc0 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(bp, bb), acc0)
+            acc1 = std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(bp, bb + 8), acc1)
+        }
+        store_av12(acc0, acc1, mut c, r * 12)
+        r += 1
+    }
+}
+
+@overflow(wrap)
+priv fn store_av12(v0: simd<f32, 8>, v1: simd<f32, 8>, mut c: [f32], cb: u64) {
+    std.simd.f32x8.store_slice(v0, mut c, cb)
+    let tail = std.simd.f32x8.to_array(v1)
+    c[cb + 8] = tail[0]
+    c[cb + 9] = tail[1]
+    c[cb + 10] = tail[2]
+    c[cb + 11] = tail[3]
+}
+
+// Store the first n lanes. Attention AV writes 12 columns, so the tail stays scalar.
+@overflow(wrap)
+priv fn store_n_row(v0: simd<f32, 8>, v1: simd<f32, 8>, n: u64, mut c: [f32], cb: u64) {
+    if n == 12 {
+        std.simd.f32x8.store_slice(v0, mut c, cb)
+        let tail = std.simd.f32x8.to_array(v1)
+        c[cb + 8] = tail[0]
+        c[cb + 9] = tail[1]
+        c[cb + 10] = tail[2]
+        c[cb + 11] = tail[3]
+        return
+    }
+    store_n16(v0, v1, n, mut c, cb)
+}
+
+// Write a GEMM tail of fewer than 16 columns. The micro-kernel still produces
+// 16 lanes; only the live prefix is stored.
+@overflow(wrap)
+priv fn store_gemm_tail(
+    tmp: [f32],
+    tb: u64,
+    nr: u64,
+    bias: f32,
+    first_k: bool,
+    apply_act: bool,
+    act: Act,
+    mut c: [f32],
+    cb: u64
+) {
+    let vb = std.simd.f32x8.splat(bias)
+    let j: u64 = 0
+    while j + 8 <= nr {
+        let raw = std.simd.f32x8.load_slice(tmp, tb + j)
+        let summed = if first_k {
+            std.simd.f32x8.add(raw, vb)
+        } else {
+            std.simd.f32x8.add(std.simd.f32x8.load_slice(c, cb + j), raw)
+        }
+        let stored = if apply_act { act_vec8(summed, act) } else { summed }
+        std.simd.f32x8.store_slice(stored, mut c, cb + j)
+        j += 8
+    }
+    while j < nr {
+        let raw = tmp[tb + j]
+        let summed = if first_k { raw + bias } else { c[cb + j] + raw }
+        c[cb + j] = if apply_act { act_scalar(summed, act) } else { summed }
+        j += 1
+    }
+}
+
+@overflow(wrap)
+priv fn store_n16(v0: simd<f32, 8>, v1: simd<f32, 8>, n: u64, mut c: [f32], cb: u64) {
+    if n >= 16 {
+        std.simd.f32x8.store_slice(v0, mut c, cb)
+        std.simd.f32x8.store_slice(v1, mut c, cb + 8)
+        return
+    }
+    if n >= 8 {
+        std.simd.f32x8.store_slice(v0, mut c, cb)
+        let tail = std.simd.f32x8.to_array(v1)
+        let t: u64 = 0
+        while 8 + t < n {
+            c[cb + 8 + t] = tail[t]
+            t += 1
+        }
+        return
+    }
+    let head = std.simd.f32x8.to_array(v0)
+    for t in 0..n { c[cb + t] = head[t] }
+}
+
+// Fast row-major SGEMM: C[m_rows, n] = A[m_rows, k] @ B[k, n], with optional
+// per-row bias (bias[row_offset + r]) and fused activation.
+@overflow(wrap)
+pub fn sgemm_nn_rows(
+    a: [f32],
+    a_row0: u64,
+    m_rows: u64,
+    b: [f32],
+    k: u64,
+    n: u64,
+    bias: [f32],
+    act: Act,
+    mut c: [f32]
+) {
+    if m_rows == 0 || n == 0 { return }
+    if k == 0 {
+        for r in 0..m_rows {
+            let bv = if bias.len() > 0 { bias[a_row0 + r] } else { 0.0f32 }
+            let val = act_scalar(bv, act)
+            let base = r * n
+            for j in 0..n { c[base + j] = val }
+        }
+        return
+    }
+    // Attention scores use a short reduction (k) or a short output width (n).
+    // The 16-wide packed kernel spends most of its time packing those shapes.
+    if bias.len() == 0 && act is .None {
+        if k == 12 && n >= 32 {
+            sgemm_qk12_rows(a, a_row0, m_rows, b, n, mut c)
+            return
+        }
+        if k > 0 && k <= 16 && n >= 32 {
+            sgemm_small_k_rows(a, a_row0, m_rows, b, k, n, mut c)
+            return
+        }
+        if n == 12 && k >= 32 {
+            sgemm_av12_rows(a, a_row0, m_rows, b, k, mut c)
+            return
+        }
+        if n > 0 && n <= 16 && k >= 32 {
+            sgemm_small_n_rows(a, a_row0, m_rows, b, k, n, mut c)
+            return
+        }
+    }
+    let kc_blk: u64 = 128
+    let has_bias = bias.len() > 0
+    let need_pack = m_rows > 4 || (n & 15u64) != 0
+    let bp = if need_pack { Vec.filled(std.num.min(kc_blk, k) * 16, 0.0f32) } else { [] }
+    let tmp = if (n & 15u64) != 0 { Vec.filled(4 * 16, 0.0f32) } else { [] }
+
+    let k0: u64 = 0
+    while k0 < k {
+        let kc = std.num.min(kc_blk, k - k0)
+        let first_k = k0 == 0
+        let last_k = k0 + kc >= k
+        let j0: u64 = 0
+        while j0 < n {
+            let nr = std.num.min(16u64, n - j0)
+            if nr == 16 && m_rows <= 4 {
+                // Direct B read (zero pack overhead!)
+                let b_off = k0 * n + j0
+                if m_rows == 4 {
+                    let ar0 = a_row0 * k + k0
+                    let bv0 = if has_bias { bias[a_row0] } else { 0.0f32 }
+                    let bv1 = if has_bias { bias[a_row0 + 1] } else { 0.0f32 }
+                    let bv2 = if has_bias { bias[a_row0 + 2] } else { 0.0f32 }
+                    let bv3 = if has_bias { bias[a_row0 + 3] } else { 0.0f32 }
+                    micro_4x16(
+                        a, ar0, ar0 + k, ar0 + 2 * k, ar0 + 3 * k,
+                        b, n, b_off, kc,
+                        mut c, j0, n + j0, 2 * n + j0, 3 * n + j0,
+                        bv0, bv1, bv2, bv3,
+                        first_k, last_k, act
+                    )
+                } else {
+                    for r in 0..m_rows {
+                        let bv0 = if has_bias { bias[a_row0 + r] } else { 0.0f32 }
+                        micro_1x16(
+                            a, (a_row0 + r) * k + k0,
+                            b, n, b_off, kc,
+                            mut c, r * n + j0,
+                            bv0, first_k, last_k, act
+                        )
+                    }
+                }
+            } else {
+                pack_b_strip(b, n, k0, kc, j0, nr, mut bp.items.slice_mut(0, kc * 16))
+                if nr == 16 {
+                    let r: u64 = 0
+                    while r + 4 <= m_rows {
+                        let ar0 = (a_row0 + r) * k + k0
+                        let bv0 = if has_bias { bias[a_row0 + r] } else { 0.0f32 }
+                        let bv1 = if has_bias { bias[a_row0 + r + 1] } else { 0.0f32 }
+                        let bv2 = if has_bias { bias[a_row0 + r + 2] } else { 0.0f32 }
+                        let bv3 = if has_bias { bias[a_row0 + r + 3] } else { 0.0f32 }
+                        micro_4x16(
+                            a, ar0, ar0 + k, ar0 + 2 * k, ar0 + 3 * k,
+                            bp, 16, 0, kc,
+                            mut c, r * n + j0, (r + 1) * n + j0, (r + 2) * n + j0, (r + 3) * n + j0,
+                            bv0, bv1, bv2, bv3,
+                            first_k, last_k, act
+                        )
+                        r += 4
+                    }
+                    while r < m_rows {
+                        let bv0 = if has_bias { bias[a_row0 + r] } else { 0.0f32 }
+                        micro_1x16(
+                            a, (a_row0 + r) * k + k0,
+                            bp, 16, 0, kc,
+                            mut c, r * n + j0,
+                            bv0, first_k, last_k, act
+                        )
+                        r += 1
+                    }
+                } else {
+                    // Tail columns (< 16)
+                    let r: u64 = 0
+                    while r + 4 <= m_rows {
+                        let ar0 = (a_row0 + r) * k + k0
+                        micro_4x16(
+                            a, ar0, ar0 + k, ar0 + 2 * k, ar0 + 3 * k,
+                            bp, 16, 0, kc,
+                            mut tmp, 0, 16, 32, 48,
+                            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+                            true, false, .None
+                        )
+                        for dr in 0..4u64 {
+                            let cb = (r + dr) * n + j0
+                            let tb = dr * 16
+                            let bv = if first_k && has_bias { bias[a_row0 + r + dr] } else { 0.0f32 }
+                            store_gemm_tail(tmp, tb, nr, bv, first_k, last_k && !(act is .None), act, mut c, cb)
+                        }
+                        r += 4
+                    }
+                    while r < m_rows {
+                        micro_1x16(
+                            a, (a_row0 + r) * k + k0,
+                            bp, 16, 0, kc,
+                            mut tmp, 0, 0.0f32, true, false, .None
+                        )
+                        let cb = r * n + j0
+                        let bv = if first_k && has_bias { bias[a_row0 + r] } else { 0.0f32 }
+                        store_gemm_tail(tmp, 0, nr, bv, first_k, last_k && !(act is .None), act, mut c, cb)
+                        r += 1
+                    }
+                }
+            }
+            j0 += 16
+        }
+        k0 += kc
+    }
+}
+
+// Fast row-major SGEMM with B transposed: C[m_rows, n] = A[m_rows, k] @ B_T[n, k]^T
+// Used by Gemm(transB=1).
+@overflow(wrap)
+pub fn sgemm_nt_rows(
+    a: [f32],
+    a_row0: u64,
+    m_rows: u64,
+    bt: [f32],
+    k: u64,
+    n: u64,
+    bias: [f32],
+    act: Act,
+    mut c: [f32]
+) {
+    let has_bias = bias.len() > 0
+    for r in 0..m_rows {
+        let ab = (a_row0 + r) * k
+        let cb = r * n
+        for j in 0..n {
+            let bb = j * k
+            let acc = std.simd.f32x8.splat(0.0f32)
+            let kk: u64 = 0
+            while kk + 8 <= k {
+                let va = std.simd.f32x8.load_slice(a, ab + kk)
+                let vb = std.simd.f32x8.load_slice(bt, bb + kk)
+                acc = std.simd.f32x8.fma(va, vb, acc)
+                kk += 8
+            }
+            let sum = std.simd.f32x8.reduce_add(acc)
+            while kk < k {
+                sum = std.f32.fma(a[ab + kk], bt[bb + kk], sum)
+                kk += 1
+            }
+            if has_bias { sum += bias[j] }
+            c[cb + j] = act_scalar(sum, act)
+        }
+    }
+}
+
+// Parallel SGEMM C[m, n] = A[m, k] @ B[k, n] (+ per-row bias + act).
+// Splits along M (rows) using par_for_chunks_mut.
+pub fn sgemm_nn(
+    a: [f32],
+    b: [f32],
+    m: u64,
+    n: u64,
+    k: u64,
+    bias: [f32],
+    act: Act,
+    threads: u64,
+    mut c: [f32]
+) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 { return }
+    let work = m * n * std.num.max(k, 1u64)
+    if threads <= 1 || m < 4 || work < 65536 {
+        sgemm_nn_rows(a, 0, m, b, k, n, bias, act, mut c)
+        return
+    }
+    let w = std.num.min(threads, std.tasks.Tasks.width())
+    if w <= 1 {
+        sgemm_nn_rows(a, 0, m, b, k, n, bias, act, mut c)
+        return
+    }
+    // Round chunk rows up to multiple of 4 for 4x16 micro-kernel alignment
+    let raw = (m + w - 1) / w
+    let rows_per = ((raw + 3) / 4) * 4
+    if rows_per >= m {
+        sgemm_nn_rows(a, 0, m, b, k, n, bias, act, mut c)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut c, rows_per * n) { idx, mut part =>
+        let r0 = idx * rows_per
+        let mr = part.len() / n
+        sgemm_nn_rows(a, r0, mr, b, k, n, bias, act, mut part)
+    }
+}
+
+// Direct SIMD 2D depthwise convolution (group == C, stride 1 or 2, kernel 3x3 or 5x5,
+// symmetric padding pad = kh/2). Zero im2col buffer, vectorized 8-wide along ow,
+// fused bias + activation.
+@overflow(wrap)
+priv fn dw_conv2d_channel(
+    x: [f32],
+    x_off: u64,
+    h: u64,
+    w: u64,
+    wt: [f32],
+    w_off: u64,
+    kh: u64,
+    kw: u64,
+    stride: u64,
+    pad: u64,
+    bv: f32,
+    act: Act,
+    oh: u64,
+    ow: u64,
+    mut y: [f32]
+) {
+    let vb = std.simd.f32x8.splat(bv)
+    if stride == 1 {
+        for oy in 0..oh {
+            let y_row = oy * ow
+            // Fast interior: ox in [pad .. ow - pad] has no horizontal clipping!
+            let left_end = std.num.min(pad, ow)
+            let right_start = if ow > pad { ow - pad } else { left_end }
+
+            // Left border
+            for ox in 0..left_end {
+                let acc = bv
+                for ky in 0..kh {
+                    let iy = oy.to_i64() + ky.to_i64() - pad.to_i64()
+                    if iy >= 0 && iy < h.to_i64() {
+                        let xr = x_off + iy.to_u64() * w
+                        let wr = w_off + ky * kw
+                        for kx in 0..kw {
+                            let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                            if ix >= 0 && ix < w.to_i64() {
+                                acc = std.f32.fma(x[xr + ix.to_u64()], wt[wr + kx], acc)
+                            }
+                        }
+                    }
+                }
+                y[y_row + ox] = act_scalar(acc, act)
+            }
+
+            // SIMD interior: 8 pixels at a time, zero horizontal bounds checks
+            let ox = left_end
+            while ox + 8 <= right_start {
+                let acc = vb
+                for ky in 0..kh {
+                    let iy = oy.to_i64() + ky.to_i64() - pad.to_i64()
+                    if iy >= 0 && iy < h.to_i64() {
+                        let xr = x_off + iy.to_u64() * w + ox - pad
+                        let wr = w_off + ky * kw
+                        for kx in 0..kw {
+                            let xv = std.simd.f32x8.load_slice(x, xr + kx)
+                            let wv = std.simd.f32x8.splat(wt[wr + kx])
+                            acc = std.simd.f32x8.fma(xv, wv, acc)
+                        }
+                    }
+                }
+                std.simd.f32x8.store_slice(act_vec8(acc, act), mut y, y_row + ox)
+                ox += 8
+            }
+
+            // Remaining interior + right border
+            while ox < ow {
+                let acc = bv
+                for ky in 0..kh {
+                    let iy = oy.to_i64() + ky.to_i64() - pad.to_i64()
+                    if iy >= 0 && iy < h.to_i64() {
+                        let xr = x_off + iy.to_u64() * w
+                        let wr = w_off + ky * kw
+                        for kx in 0..kw {
+                            let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                            if ix >= 0 && ix < w.to_i64() {
+                                acc = std.f32.fma(x[xr + ix.to_u64()], wt[wr + kx], acc)
+                            }
+                        }
+                    }
+                }
+                y[y_row + ox] = act_scalar(acc, act)
+                ox += 1
+            }
+        }
+    } else {
+        // Stride >= 2 (e.g. stride 2): scalar inner with tight row checks
+        let hi = h.to_i64()
+        let wi = w.to_i64()
+        let pi = pad.to_i64()
+        let si = stride.to_i64()
+        for oy in 0..oh {
+            let y_row = oy * ow
+            let base_y = oy.to_i64() * si - pi
+            // Fast interior columns where ox*stride - pad >= 0 and ox*stride - pad + kw <= w
+            let ox_lo: u64 = 0
+            while ox_lo < ow && ox_lo.to_i64() * si - pi < 0 { ox_lo += 1 }
+            let ox_hi = ow
+            while ox_hi > ox_lo && (ox_hi - 1).to_i64() * si - pi + kw.to_i64() > wi { ox_hi -= 1 }
+
+            for ox in 0..ox_lo {
+                let acc = bv
+                let base_x = ox.to_i64() * si - pi
+                for ky in 0..kh {
+                    let iy = base_y + ky.to_i64()
+                    if iy >= 0 && iy < hi {
+                        let xr = x_off + iy.to_u64() * w
+                        let wr = w_off + ky * kw
+                        for kx in 0..kw {
+                            let ix = base_x + kx.to_i64()
+                            if ix >= 0 && ix < wi {
+                                acc = std.f32.fma(x[xr + ix.to_u64()], wt[wr + kx], acc)
+                            }
+                        }
+                    }
+                }
+                y[y_row + ox] = act_scalar(acc, act)
+            }
+
+            // Interior (no x bounds checks)
+            for ox in ox_lo..ox_hi {
+                let acc = bv
+                let bx = (ox.to_i64() * si - pi).to_u64()
+                for ky in 0..kh {
+                    let iy = base_y + ky.to_i64()
+                    if iy >= 0 && iy < hi {
+                        let xr = x_off + iy.to_u64() * w + bx
+                        let wr = w_off + ky * kw
+                        for kx in 0..kw {
+                            acc = std.f32.fma(x[xr + kx], wt[wr + kx], acc)
+                        }
+                    }
+                }
+                y[y_row + ox] = act_scalar(acc, act)
+            }
+
+            for ox in ox_hi..ow {
+                let acc = bv
+                let base_x = ox.to_i64() * si - pi
+                for ky in 0..kh {
+                    let iy = base_y + ky.to_i64()
+                    if iy >= 0 && iy < hi {
+                        let xr = x_off + iy.to_u64() * w
+                        let wr = w_off + ky * kw
+                        for kx in 0..kw {
+                            let ix = base_x + kx.to_i64()
+                            if ix >= 0 && ix < wi {
+                                acc = std.f32.fma(x[xr + ix.to_u64()], wt[wr + kx], acc)
+                            }
+                        }
+                    }
+                }
+                y[y_row + ox] = act_scalar(acc, act)
+            }
+        }
+    }
+}
+
+pub fn conv2d_depthwise(
+    x: [f32],
+    batch: u64,
+    c_ch: u64,
+    h: u64,
+    w: u64,
+    wt: [f32],
+    bias: [f32],
+    kh: u64,
+    kw: u64,
+    stride: u64,
+    pad: u64,
+    act: Act,
+    oh: u64,
+    ow: u64,
+    threads: u64,
+    mut y: [f32]
+) needs { std.tasks.Tasks } {
+    let total_planes = batch * c_ch
+    let in_plane = h * w
+    let out_plane = oh * ow
+    let ksize = kh * kw
+    let has_bias = bias.len() > 0
+    let work = total_planes * out_plane * ksize
+    if threads <= 1 || total_planes <= 1 || work < 65536 {
+        for p in 0..total_planes {
+            let ch = p % c_ch
+            let bv = if has_bias { bias[ch] } else { 0.0f32 }
+            let y_slice = y[p * out_plane..(p + 1) * out_plane]
+            let _ = y_slice
+            dw_conv2d_channel(
+                x, p * in_plane, h, w, wt, ch * ksize, kh, kw, stride, pad, bv, act, oh, ow,
+                mut y[p * out_plane..(p + 1) * out_plane]
+            )
+        }
+        return
+    }
+    let wk = std.num.min(threads, std.tasks.Tasks.width())
+    let planes_per = std.num.max(1u64, (total_planes + wk - 1) / wk)
+    std.tasks.par_for_chunks_mut(mut y, planes_per * out_plane) { idx, mut part =>
+        let p0 = idx * planes_per
+        let cnt = part.len() / out_plane
+        for dp in 0..cnt {
+            let p = p0 + dp
+            let ch = p % c_ch
+            let bv = if has_bias { bias[ch] } else { 0.0f32 }
+            dw_conv2d_channel(
+                x, p * in_plane, h, w, wt, ch * ksize, kh, kw, stride, pad, bv, act, oh, ow,
+                mut part[dp * out_plane..(dp + 1) * out_plane]
+            )
+        }
+    }
+}
+
+// Direct SIMD 1D depthwise convolution (group == C, stride 1, symmetric pad)
+@overflow(wrap)
+pub fn conv1d_depthwise(
+    x: [f32],
+    batch: u64,
+    c_ch: u64,
+    len: u64,
+    wt: [f32],
+    bias: [f32],
+    kw: u64,
+    pad: u64,
+    act: Act,
+    threads: u64,
+    mut y: [f32]
+) needs { std.tasks.Tasks } {
+    let total_planes = batch * c_ch
+    let has_bias = bias.len() > 0
+    let left_end = std.num.min(pad, len)
+    let right_start = if len > pad { len - pad } else { left_end }
+    let work = total_planes * len * kw
+    if threads <= 1 || total_planes <= 1 || work < 65536 {
+        for p in 0..total_planes {
+            let ch = p % c_ch
+            let bv = if has_bias { bias[ch] } else { 0.0f32 }
+            let vb = std.simd.f32x8.splat(bv)
+            let xb = p * len
+            let wb = ch * kw
+            let yb = p * len
+            for ox in 0..left_end {
+                let acc = bv
+                for kx in 0..kw {
+                    let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                    if ix >= 0 && ix < len.to_i64() {
+                        acc = std.f32.fma(x[xb + ix.to_u64()], wt[wb + kx], acc)
+                    }
+                }
+                y[yb + ox] = act_scalar(acc, act)
+            }
+            let ox = left_end
+            while ox + 8 <= right_start {
+                let acc = vb
+                let xr = xb + ox - pad
+                for kx in 0..kw {
+                    let xv = std.simd.f32x8.load_slice(x, xr + kx)
+                    let wv = std.simd.f32x8.splat(wt[wb + kx])
+                    acc = std.simd.f32x8.fma(xv, wv, acc)
+                }
+                std.simd.f32x8.store_slice(act_vec8(acc, act), mut y, yb + ox)
+                ox += 8
+            }
+            while ox < len {
+                let acc = bv
+                for kx in 0..kw {
+                    let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                    if ix >= 0 && ix < len.to_i64() {
+                        acc = std.f32.fma(x[xb + ix.to_u64()], wt[wb + kx], acc)
+                    }
+                }
+                y[yb + ox] = act_scalar(acc, act)
+                ox += 1
+            }
+        }
+        return
+    }
+    let wk = std.num.min(threads, std.tasks.Tasks.width())
+    let planes_per = std.num.max(1u64, (total_planes + wk - 1) / wk)
+    std.tasks.par_for_chunks_mut(mut y, planes_per * len) { idx, mut part =>
+        let p0 = idx * planes_per
+        let cnt = part.len() / len
+        for dp in 0..cnt {
+            let p = p0 + dp
+            let ch = p % c_ch
+            let bv = if has_bias { bias[ch] } else { 0.0f32 }
+            let vb = std.simd.f32x8.splat(bv)
+            let xb = p * len
+            let wb = ch * kw
+            let yb = dp * len
+            for ox in 0..left_end {
+                let acc = bv
+                for kx in 0..kw {
+                    let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                    if ix >= 0 && ix < len.to_i64() {
+                        acc = std.f32.fma(x[xb + ix.to_u64()], wt[wb + kx], acc)
+                    }
+                }
+                part[yb + ox] = act_scalar(acc, act)
+            }
+            let ox = left_end
+            while ox + 8 <= right_start {
+                let acc = vb
+                let xr = xb + ox - pad
+                for kx in 0..kw {
+                    let xv = std.simd.f32x8.load_slice(x, xr + kx)
+                    let wv = std.simd.f32x8.splat(wt[wb + kx])
+                    acc = std.simd.f32x8.fma(xv, wv, acc)
+                }
+                std.simd.f32x8.store_slice(act_vec8(acc, act), mut part, yb + ox)
+                ox += 8
+            }
+            while ox < len {
+                let acc = bv
+                for kx in 0..kw {
+                    let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                    if ix >= 0 && ix < len.to_i64() {
+                        acc = std.f32.fma(x[xb + ix.to_u64()], wt[wb + kx], acc)
+                    }
+                }
+                part[yb + ox] = act_scalar(acc, act)
+                ox += 1
+            }
+        }
+    }
+}
+
+// Direct SIMD grouped 1D conv, stride 1, symmetric pad, output length == input length.
+// Avoids im2col for the small per-group GEMMs in rec.onnx (group=14, c_in_g=4, kw=5).
+@overflow(wrap)
+pub fn conv1d_grouped_direct(
+    x: [f32],
+    w: [f32],
+    bias: [f32],
+    b: u64,
+    in_b: u64,
+    len: u64,
+    group: u64,
+    c_in_g: u64,
+    c_out_g: u64,
+    kw: u64,
+    pad: u64,
+    act: Act,
+    mut dst: [f32]
+) {
+    let has_bias = bias.len() > 0
+    let left = std.num.min(pad, len)
+    let right = if len > pad { len - pad } else { left }
+    for g in 0..group {
+        let ci0 = g * c_in_g
+        let co0 = g * c_out_g
+        // Four outputs share each input window. rec.onnx grouped convs are 4x4.
+        if c_out_g == 4 {
+            let bv0 = if has_bias { bias[co0] } else { 0.0f32 }
+            let bv1 = if has_bias { bias[co0 + 1] } else { 0.0f32 }
+            let bv2 = if has_bias { bias[co0 + 2] } else { 0.0f32 }
+            let bv3 = if has_bias { bias[co0 + 3] } else { 0.0f32 }
+            let y0 = co0 * len
+            let y1 = y0 + len
+            let y2 = y1 + len
+            let y3 = y2 + len
+            let w0 = co0 * c_in_g * kw
+            let w1 = w0 + c_in_g * kw
+            let w2 = w1 + c_in_g * kw
+            let w3 = w2 + c_in_g * kw
+            for ox in 0..left {
+                let acc0 = bv0
+                let acc1 = bv1
+                let acc2 = bv2
+                let acc3 = bv3
+                for ic in 0..c_in_g {
+                    let xb = b * in_b + (ci0 + ic) * len
+                    let wb = ic * kw
+                    for kx in 0..kw {
+                        let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                        if ix >= 0 && ix < len.to_i64() {
+                            let xv = x[xb + ix.to_u64()]
+                            acc0 = std.f32.fma(xv, w[w0 + wb + kx], acc0)
+                            acc1 = std.f32.fma(xv, w[w1 + wb + kx], acc1)
+                            acc2 = std.f32.fma(xv, w[w2 + wb + kx], acc2)
+                            acc3 = std.f32.fma(xv, w[w3 + wb + kx], acc3)
+                        }
+                    }
+                }
+                dst[y0 + ox] = act_scalar(acc0, act)
+                dst[y1 + ox] = act_scalar(acc1, act)
+                dst[y2 + ox] = act_scalar(acc2, act)
+                dst[y3 + ox] = act_scalar(acc3, act)
+            }
+            let ox = left
+            let vb0 = std.simd.f32x8.splat(bv0)
+            let vb1 = std.simd.f32x8.splat(bv1)
+            let vb2 = std.simd.f32x8.splat(bv2)
+            let vb3 = std.simd.f32x8.splat(bv3)
+            while ox + 8 <= right {
+                let acc0 = vb0
+                let acc1 = vb1
+                let acc2 = vb2
+                let acc3 = vb3
+                for ic in 0..c_in_g {
+                    let xb = b * in_b + (ci0 + ic) * len
+                    let wb = ic * kw
+                    for kx in 0..kw {
+                        let xv = std.simd.f32x8.load_slice(x, xb + ox + kx - pad)
+                        acc0 = std.simd.f32x8.fma(xv, std.simd.f32x8.splat(w[w0 + wb + kx]), acc0)
+                        acc1 = std.simd.f32x8.fma(xv, std.simd.f32x8.splat(w[w1 + wb + kx]), acc1)
+                        acc2 = std.simd.f32x8.fma(xv, std.simd.f32x8.splat(w[w2 + wb + kx]), acc2)
+                        acc3 = std.simd.f32x8.fma(xv, std.simd.f32x8.splat(w[w3 + wb + kx]), acc3)
+                    }
+                }
+                std.simd.f32x8.store_slice(act_vec8(acc0, act), mut dst, y0 + ox)
+                std.simd.f32x8.store_slice(act_vec8(acc1, act), mut dst, y1 + ox)
+                std.simd.f32x8.store_slice(act_vec8(acc2, act), mut dst, y2 + ox)
+                std.simd.f32x8.store_slice(act_vec8(acc3, act), mut dst, y3 + ox)
+                ox += 8
+            }
+            while ox < len {
+                let acc0 = bv0
+                let acc1 = bv1
+                let acc2 = bv2
+                let acc3 = bv3
+                for ic in 0..c_in_g {
+                    let xb = b * in_b + (ci0 + ic) * len
+                    let wb = ic * kw
+                    for kx in 0..kw {
+                        let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                        if ix >= 0 && ix < len.to_i64() {
+                            let xv = x[xb + ix.to_u64()]
+                            acc0 = std.f32.fma(xv, w[w0 + wb + kx], acc0)
+                            acc1 = std.f32.fma(xv, w[w1 + wb + kx], acc1)
+                            acc2 = std.f32.fma(xv, w[w2 + wb + kx], acc2)
+                            acc3 = std.f32.fma(xv, w[w3 + wb + kx], acc3)
+                        }
+                    }
+                }
+                dst[y0 + ox] = act_scalar(acc0, act)
+                dst[y1 + ox] = act_scalar(acc1, act)
+                dst[y2 + ox] = act_scalar(acc2, act)
+                dst[y3 + ox] = act_scalar(acc3, act)
+                ox += 1
+            }
+            continue
+        }
+        for oc in 0..c_out_g {
+            let co = co0 + oc
+            let bv = if has_bias { bias[co] } else { 0.0f32 }
+            let vb = std.simd.f32x8.splat(bv)
+            let yb = co * len
+            let wb0 = co * c_in_g * kw
+            for ox in 0..left {
+                let acc = bv
+                for ic in 0..c_in_g {
+                    let xb = b * in_b + (ci0 + ic) * len
+                    let wb = wb0 + ic * kw
+                    for kx in 0..kw {
+                        let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                        if ix >= 0 && ix < len.to_i64() {
+                            acc = std.f32.fma(x[xb + ix.to_u64()], w[wb + kx], acc)
+                        }
+                    }
+                }
+                dst[yb + ox] = act_scalar(acc, act)
+            }
+            let ox = left
+            while ox + 8 <= right {
+                let acc = vb
+                for ic in 0..c_in_g {
+                    let xb = b * in_b + (ci0 + ic) * len
+                    let wb = wb0 + ic * kw
+                    for kx in 0..kw {
+                        let xv = std.simd.f32x8.load_slice(x, xb + ox + kx - pad)
+                        let wv = std.simd.f32x8.splat(w[wb + kx])
+                        acc = std.simd.f32x8.fma(xv, wv, acc)
+                    }
+                }
+                std.simd.f32x8.store_slice(act_vec8(acc, act), mut dst, yb + ox)
+                ox += 8
+            }
+            while ox < len {
+                let acc = bv
+                for ic in 0..c_in_g {
+                    let xb = b * in_b + (ci0 + ic) * len
+                    let wb = wb0 + ic * kw
+                    for kx in 0..kw {
+                        let ix = ox.to_i64() + kx.to_i64() - pad.to_i64()
+                        if ix >= 0 && ix < len.to_i64() {
+                            acc = std.f32.fma(x[xb + ix.to_u64()], w[wb + kx], acc)
+                        }
+                    }
+                }
+                dst[yb + ox] = act_scalar(acc, act)
+                ox += 1
+            }
+        }
+    }
+}

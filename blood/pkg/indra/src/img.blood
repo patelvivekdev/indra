@@ -1,0 +1,578 @@
+namespace indra_tiny
+
+// Pure-Blood grayscale image operations matching OpenCV (cv2) semantics:
+// decoding via official `image` package, INTER_AREA and INTER_LINEAR resize,
+// rot90, bilinear affine rotation (BORDER_REPLICATE / BORDER_CONSTANT),
+// 4- and 8-connected components with stats, 5x5 dilation, and integral images.
+
+pub struct GrayImage {
+    pub h: u64
+    pub w: u64
+    pub data: Vec<u8>
+}
+
+pub fn GrayImage.clone_img(img: GrayImage) -> GrayImage {
+    GrayImage { h: img.h, w: img.w, data: img.data.clone() }
+}
+
+pub fn decode_gray(bytes: [u8]) -> GrayImage fails { Error } {
+    let caps = image.Caps { max_pixels: 100_000_000u64 }
+    let img = try {
+        image.decode(bytes, caps)?
+    } catch {
+        _ => { fail err("failed to decode image (supported: PNG, JPEG, BMP, GIF, WebP)") }
+    }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let n = w * h
+    let out = Vec.with_capacity<u8>(n)
+    let px = img.pixels.view_of()
+    for i in 0..n {
+        let p = i * 4
+        let r = px[p].to_u32()
+        let g = px[p + 1].to_u32()
+        let b = px[p + 2].to_u32()
+        // cv2.imread(..., IMREAD_GRAYSCALE) on PNG uses libpng rgb_to_gray
+        // with OpenCV weights 0.299/0.587: Y = (9797*R + 19234*G + 3737*B) >> 15
+        let y = (r * 9797u32 + g * 19234u32 + b * 3737u32) >> 15u32
+        out.push(if y > 255u32 { 255u8 } else { y.to_u8() })
+    }
+    GrayImage { h, w, data: out }
+}
+
+pub fn load_gray(path: str) -> GrayImage needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    decode_gray(bytes)?
+}
+
+// Separable box-filter area downsampling matching cv2.INTER_AREA
+@overflow(wrap)
+pub fn resize_area(img: GrayImage, nw: u64, nh: u64) -> GrayImage {
+    if img.w == nw && img.h == nh { return img.clone_img() }
+    if nw == 0 || nh == 0 || img.w == 0 || img.h == 0 {
+        return GrayImage { h: nh, w: nw, data: Vec.filled(nw * nh, 0u8) }
+    }
+    let sw = img.w
+    let sh = img.h
+    let scale_x = sw.to_f64() / nw.to_f64()
+    let scale_y = sh.to_f64() / nh.to_f64()
+
+    // Precompute horizontal span tables
+    let x0s = Vec.with_capacity<u64>(nw)
+    let x1s = Vec.with_capacity<u64>(nw)
+    let xl_w = Vec.with_capacity<f32>(nw)
+    let xr_w = Vec.with_capacity<f32>(nw)
+    let x_inv = Vec.with_capacity<f32>(nw)
+    for dx in 0..nw {
+        let fx0 = dx.to_f64() * scale_x
+        let fx1 = (dx + 1).to_f64() * scale_x
+        let ix0 = std.f64.floor(fx0).to_u64()
+        let ix1 = std.num.min(sw, std.f64.ceil(fx1).to_u64())
+        let lw = if ix1 > ix0 + 1 { (ix0.to_f64() + 1.0 - fx0).to_f32() } else { (fx1 - fx0).to_f32() }
+        let rw = if ix1 > ix0 + 1 { (fx1 - (ix1 - 1).to_f64()).to_f32() } else { 0.0f32 }
+        x0s.push(ix0)
+        x1s.push(ix1)
+        xl_w.push(lw)
+        xr_w.push(rw)
+        x_inv.push((1.0 / (fx1 - fx0)).to_f32())
+    }
+
+    // Pass 1: horizontal into f32 [sh, nw]
+    let tmp = Vec.filled(sh * nw, 0.0f32)
+    let src = img.data.view_of()
+    for sy in 0..sh {
+        let srow = sy * sw
+        let drow = sy * nw
+        for dx in 0..nw {
+            let a = x0s[dx]
+            let b = x1s[dx]
+            let acc = src[srow + a].to_f32() * xl_w[dx]
+            if b > a + 1 {
+                for sx in (a + 1)..(b - 1) {
+                    acc += src[srow + sx].to_f32()
+                }
+                acc += src[srow + b - 1].to_f32() * xr_w[dx]
+            }
+            tmp[drow + dx] = acc * x_inv[dx]
+        }
+    }
+
+    // Pass 2: vertical into u8 [nh, nw]
+    let out = Vec.filled(nh * nw, 0u8)
+    for dy in 0..nh {
+        let fy0 = dy.to_f64() * scale_y
+        let fy1 = (dy + 1).to_f64() * scale_y
+        let iy0 = std.f64.floor(fy0).to_u64()
+        let iy1 = std.num.min(sh, std.f64.ceil(fy1).to_u64())
+        let tw = if iy1 > iy0 + 1 { (iy0.to_f64() + 1.0 - fy0).to_f32() } else { (fy1 - fy0).to_f32() }
+        let bw = if iy1 > iy0 + 1 { (fy1 - (iy1 - 1).to_f64()).to_f32() } else { 0.0f32 }
+        let yinv = (1.0 / (fy1 - fy0)).to_f32()
+        let drow = dy * nw
+        for dx in 0..nw {
+            let acc = tmp[iy0 * nw + dx] * tw
+            if iy1 > iy0 + 1 {
+                for sy in (iy0 + 1)..(iy1 - 1) {
+                    acc += tmp[sy * nw + dx]
+                }
+                acc += tmp[(iy1 - 1) * nw + dx] * bw
+            }
+            let v = std.f32.round(acc * yinv)
+            out[drow + dx] = std.num.clamp(v.to_i64(), 0, 255).to_u8()
+        }
+    }
+    GrayImage { h: nh, w: nw, data: out }
+}
+
+// OpenCV cvRound: round half to even (lrint / FE_TONEAREST).
+priv fn cv_round_i32(x: f32) -> i32 {
+    let f = std.f32.floor(x)
+    let frac = x - f
+    let i = f.to_i32()
+    if frac > 0.5f32 { return i + 1i32 }
+    if frac < 0.5f32 { return i }
+    if i % 2i32 == 0i32 { i } else { i + 1i32 }
+}
+
+priv fn sat_short(x: f32) -> i32 {
+    let v = cv_round_i32(x)
+    if v < -32768i32 { -32768i32 } else if v > 32767i32 { 32767i32 } else { v }
+}
+
+priv fn clip_row(sy: i64, sh: u64) -> u64 {
+    if sy < 0 { 0u64 } else if sy >= sh.to_i64() { sh - 1 } else { sy.to_u64() }
+}
+
+// Bit-exact cv2.INTER_LINEAR for 8-bit grayscale (OpenCV 5.x fixed-point path):
+// INTER_RESIZE_COEF_BITS=11, float axis map, HResizeLinear into i32, and the
+// 8u VResizeLinear formula. Y offsets stay unclipped; rows are replicated.
+@overflow(wrap)
+pub fn resize_linear(img: GrayImage, nw: u64, nh: u64) -> GrayImage {
+    if img.w == nw && img.h == nh { return img.clone_img() }
+    if nw == 0 || nh == 0 || img.w == 0 || img.h == 0 {
+        return GrayImage { h: nh, w: nw, data: Vec.filled(nw * nh, 0u8) }
+    }
+    let sw = img.w
+    let sh = img.h
+    let scale_x = sw.to_f64() / nw.to_f64()
+    let scale_y = sh.to_f64() / nh.to_f64()
+    let coef_scale = 2048.0f32
+
+    let xofs = Vec.with_capacity<u64>(nw)
+    let xa0 = Vec.with_capacity<i32>(nw)
+    let xa1 = Vec.with_capacity<i32>(nw)
+    let sw1 = sw.to_i64() - 1
+    for dx in 0..nw {
+        let fx0 = ((dx.to_f64() + 0.5) * scale_x - 0.5).to_f32()
+        let sx0 = std.f32.floor(fx0).to_i64()
+        let fx = fx0 - sx0.to_f32()
+        let sx = sx0
+        if sx < 0 {
+            fx = 0.0f32
+            sx = 0
+        }
+        if sx >= sw1 {
+            fx = 0.0f32
+            sx = sw1
+        }
+        xofs.push(sx.to_u64())
+        xa0.push(sat_short((1.0f32 - fx) * coef_scale))
+        xa1.push(sat_short(fx * coef_scale))
+    }
+
+    let yofs = Vec.with_capacity<i64>(nh)
+    let yb0 = Vec.with_capacity<i32>(nh)
+    let yb1 = Vec.with_capacity<i32>(nh)
+    for dy in 0..nh {
+        let fy0 = ((dy.to_f64() + 0.5) * scale_y - 0.5).to_f32()
+        let sy = std.f32.floor(fy0).to_i64()
+        let fy = fy0 - sy.to_f32()
+        yofs.push(sy)
+        yb0.push(sat_short((1.0f32 - fy) * coef_scale))
+        yb1.push(sat_short(fy * coef_scale))
+    }
+
+    // Horizontal pass: every source row -> i32 [sh, nw]
+    let hbuf = Vec.filled(sh * nw, 0i32)
+    let src = img.data.view_of()
+    for sy in 0..sh {
+        let srow = sy * sw
+        let drow = sy * nw
+        for dx in 0..nw {
+            let sx = xofs[dx]
+            let sx1 = if sx + 1 < sw { sx + 1 } else { sw - 1 }
+            hbuf[drow + dx] = src[srow + sx].to_i32() * xa0[dx] + src[srow + sx1].to_i32() * xa1[dx]
+        }
+    }
+
+    let out = Vec.filled(nh * nw, 0u8)
+    for dy in 0..nh {
+        let sy = yofs[dy]
+        let r0 = clip_row(sy, sh) * nw
+        let r1 = clip_row(sy + 1, sh) * nw
+        let b0 = yb0[dy]
+        let b1 = yb1[dy]
+        let drow = dy * nw
+        for dx in 0..nw {
+            let v = (((b0 * (hbuf[r0 + dx] >> 4i32)) >> 16i32) + ((b1 * (hbuf[r1 + dx] >> 4i32)) >> 16i32) + 2i32) >> 2i32
+            out[drow + dx] = if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+        }
+    }
+    GrayImage { h: nh, w: nw, data: out }
+}
+
+pub fn resize_gray(img: GrayImage, nw: u64, nh: u64, use_area: bool) -> GrayImage {
+    if use_area && (nw < img.w || nh < img.h) {
+        resize_area(img, nw, nh)
+    } else {
+        resize_linear(img, nw, nh)
+    }
+}
+
+// np.rot90(img, k): counter-clockwise k quarter turns
+@overflow(wrap)
+pub fn rot90(img: GrayImage, k: i64) -> GrayImage {
+    let m = ((k % 4) + 4) % 4
+    if m == 0 { return img.clone_img() }
+    let h = img.h
+    let w = img.w
+    let src = img.data.view_of()
+    if m == 2 {
+        let out = Vec.filled(h * w, 0u8)
+        let n = h * w
+        for i in 0..n { out[i] = src[n - 1 - i] }
+        return GrayImage { h, w, data: out }
+    }
+    if m == 1 {
+        // 90 deg CCW: out[r, c] = src[c, w - 1 - r], shape [w, h]
+        let out = Vec.filled(w * h, 0u8)
+        for r in 0..w {
+            let sc = w - 1 - r
+            let drow = r * h
+            for c in 0..h {
+                out[drow + c] = src[c * w + sc]
+            }
+        }
+        return GrayImage { h: w, w: h, data: out }
+    }
+    // m == 3 (90 deg CW): out[r, c] = src[h - 1 - c, r], shape [w, h]
+    let out = Vec.filled(w * h, 0u8)
+    for r in 0..w {
+        let drow = r * h
+        for c in 0..h {
+            out[drow + c] = src[(h - 1 - c) * w + r]
+        }
+    }
+    GrayImage { h: w, w: h, data: out }
+}
+
+// Exact cv2.getRotationMatrix2D((w/2, h/2), degrees, 1.0) + cv2.warpAffine(INTER_LINEAR)
+// For inverse mapping from dest (dx, dy) to src (sx, sy):
+// OpenCV forward M maps src -> dst:
+//   dx =  cos(a)*sx + sin(a)*sy + (1 - cos)*cx - sin*cy
+//   dy = -sin(a)*sx + cos(a)*sy + sin*cx + (1 - cos)*cy
+// So inverse maps dst -> src:
+//   sx =  cos(a)*(dx - cx) - sin(a)*(dy - cy) + cx
+//   sy =  sin(a)*(dx - cx) + cos(a)*(dy - cy) + cy
+@overflow(wrap)
+pub fn rotate_page_affine(img: GrayImage, degrees: f64, replicate: bool, threads: u64) -> GrayImage needs { std.tasks.Tasks } {
+    let h = img.h
+    let w = img.w
+    let rad = degrees * 3.141592653589793 / 180.0
+    let ca = std.f64.cos(rad)
+    let sa = std.f64.sin(rad)
+    let cx = w.to_f64() * 0.5
+    let cy = h.to_f64() * 0.5
+    let out = Vec.filled(h * w, 0u8)
+    let hi = h.to_i64()
+    let wi = w.to_i64()
+
+    if threads > 1 && h >= 16 && h * w >= 65536 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let rp = std.num.max(1u64, (h + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut out, rp * w) { idx, mut part =>
+            let y0 = idx * rp
+            let cnt = part.len() / w
+            rotate_rows(img.data, h, w, hi, wi, ca, sa, cx, cy, replicate, y0, cnt, mut part)
+        }
+    } else {
+        rotate_rows(img.data, h, w, hi, wi, ca, sa, cx, cy, replicate, 0, h, mut out)
+    }
+    GrayImage { h, w, data: out }
+}
+
+@overflow(wrap)
+priv fn rotate_rows(
+    src: [u8],
+    h: u64,
+    w: u64,
+    hi: i64,
+    wi: i64,
+    ca: f64,
+    sa: f64,
+    cx: f64,
+    cy: f64,
+    replicate: bool,
+    y0: u64,
+    cnt: u64,
+    mut dst: [u8]
+) {
+    let _ = h
+    for dy_rel in 0..cnt {
+        let dy = (y0 + dy_rel).to_f64() - cy
+        let sx_base = -sa * dy + cx - ca * cx
+        let sy_base = ca * dy + cy - sa * cx
+        let drow = dy_rel * w
+        for dx_u in 0..w {
+            let dxf = dx_u.to_f64()
+            let sx = sx_base + ca * dxf
+            let sy = sy_base + sa * dxf
+            let x0 = std.f64.floor(sx).to_i64()
+            let y_0 = std.f64.floor(sy).to_i64()
+            let fx = (sx - x0.to_f64()).to_f32()
+            let fy = (sy - y_0.to_f64()).to_f32()
+            if x0 >= 0 && x0 + 1 < wi && y_0 >= 0 && y_0 + 1 < hi {
+                let r0 = y_0.to_u64() * w + x0.to_u64()
+                let r1 = r0 + w
+                let fx1 = 1.0f32 - fx
+                let top = src[r0].to_f32() * fx1 + src[r0 + 1].to_f32() * fx
+                let bot = src[r1].to_f32() * fx1 + src[r1 + 1].to_f32() * fx
+                let v = std.f32.round(top * (1.0f32 - fy) + bot * fy)
+                dst[drow + dx_u] = std.num.clamp(v.to_i64(), 0, 255).to_u8()
+            } else if replicate {
+                let cx0 = std.num.clamp(x0, 0, wi - 1).to_u64()
+                let cx1 = std.num.clamp(x0 + 1, 0, wi - 1).to_u64()
+                let cy0 = std.num.clamp(y_0, 0, hi - 1).to_u64() * w
+                let cy1 = std.num.clamp(y_0 + 1, 0, hi - 1).to_u64() * w
+                let fx1 = 1.0f32 - fx
+                let top = src[cy0 + cx0].to_f32() * fx1 + src[cy0 + cx1].to_f32() * fx
+                let bot = src[cy1 + cx0].to_f32() * fx1 + src[cy1 + cx1].to_f32() * fx
+                let v = std.f32.round(top * (1.0f32 - fy) + bot * fy)
+                dst[drow + dx_u] = std.num.clamp(v.to_i64(), 0, 255).to_u8()
+            } else {
+                // BORDER_CONSTANT(0)
+                let p00 = if x0 >= 0 && x0 < wi && y_0 >= 0 && y_0 < hi { src[y_0.to_u64() * w + x0.to_u64()].to_f32() } else { 0.0f32 }
+                let p01 = if x0 + 1 >= 0 && x0 + 1 < wi && y_0 >= 0 && y_0 < hi { src[y_0.to_u64() * w + (x0 + 1).to_u64()].to_f32() } else { 0.0f32 }
+                let p10 = if x0 >= 0 && x0 < wi && y_0 + 1 >= 0 && y_0 + 1 < hi { src[(y_0 + 1).to_u64() * w + x0.to_u64()].to_f32() } else { 0.0f32 }
+                let p11 = if x0 + 1 >= 0 && x0 + 1 < wi && y_0 + 1 >= 0 && y_0 + 1 < hi { src[(y_0 + 1).to_u64() * w + (x0 + 1).to_u64()].to_f32() } else { 0.0f32 }
+                let fx1 = 1.0f32 - fx
+                let top = p00 * fx1 + p01 * fx
+                let bot = p10 * fx1 + p11 * fx
+                let v = std.f32.round(top * (1.0f32 - fy) + bot * fy)
+                dst[drow + dx_u] = std.num.clamp(v.to_i64(), 0, 255).to_u8()
+            }
+        }
+    }
+}
+
+// Map a box from rotate_page(degrees) back to the un-deskewed page
+pub fn unrotate_box(b: Box4, degrees: f64, w: u64, h: u64) -> Box4 {
+    let rad = (-degrees) * 3.141592653589793 / 180.0
+    let ca = std.f64.cos(rad)
+    let sa = std.f64.sin(rad)
+    let cx = w.to_f64() * 0.5
+    let cy = h.to_f64() * 0.5
+    let tx = (1.0 - ca) * cx - sa * cy
+    let ty = sa * cx + (1.0 - ca) * cy
+
+    let xs: [f64; 4] = [b.x0.to_f64(), b.x1.to_f64(), b.x0.to_f64(), b.x1.to_f64()]
+    let ys: [f64; 4] = [b.y0.to_f64(), b.y0.to_f64(), b.y1.to_f64(), b.y1.to_f64()]
+    let mnx = 1e18
+    let mny = 1e18
+    let mxx = -1e18
+    let mxy = -1e18
+    for k in 0..4u64 {
+        let nx = ca * xs[k] + sa * ys[k] + tx
+        let ny = -sa * xs[k] + ca * ys[k] + ty
+        if nx < mnx { mnx = nx }
+        if ny < mny { mny = ny }
+        if nx > mxx { mxx = nx }
+        if ny > mxy { mxy = ny }
+    }
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    Box4 {
+        x0: round_f32_1(std.num.clamp(mnx, 0.0, wf).to_f32())
+        y0: round_f32_1(std.num.clamp(mny, 0.0, hf).to_f32())
+        x1: round_f32_1(std.num.clamp(mxx, 0.0, wf).to_f32())
+        y1: round_f32_1(std.num.clamp(mxy, 0.0, hf).to_f32())
+    }
+}
+
+@derive(Copy)
+pub struct CcStat {
+    pub left: u64
+    pub top: u64
+    pub width: u64
+    pub height: u64
+    pub area: u64
+}
+
+priv fn uf_find(mut parent: [u32], x: u32) -> u32 {
+    let r = x
+    while parent[r.to_u64()] != r {
+        r = parent[r.to_u64()]
+    }
+    let c = x
+    while parent[c.to_u64()] != r {
+        let nxt = parent[c.to_u64()]
+        parent[c.to_u64()] = r
+        c = nxt
+    }
+    r
+}
+
+priv fn uf_union(mut parent: [u32], a: u32, b: u32) -> u32 {
+    let ra = uf_find(mut parent, a)
+    let rb = uf_find(mut parent, b)
+    if ra == rb { return ra }
+    if ra < rb {
+        parent[rb.to_u64()] = ra
+        ra
+    } else {
+        parent[ra.to_u64()] = rb
+        rb
+    }
+}
+
+// Fast 2-pass union-find Connected Components with Stats (4- or 8-connectivity)
+@overflow(wrap)
+pub fn connected_components(mask: [u8], h: u64, w: u64, conn8: bool) -> (u64, Vec<u32>, Vec<CcStat>) {
+    let n = h * w
+    let labels = Vec.filled(n, 0u32)
+    let parent: Vec<u32> = [0u32]
+    let next_lab: u32 = 1
+
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            if mask[row + x] == 0 { continue }
+            let best: u32 = 0
+            if x > 0 && labels[row + x - 1] != 0 {
+                best = labels[row + x - 1]
+            }
+            if y > 0 {
+                let up = labels[row - w + x]
+                if up != 0 {
+                    best = if best == 0 { up } else { uf_union(mut parent, best, up) }
+                }
+                if conn8 {
+                    if x > 0 {
+                        let ul = labels[row - w + x - 1]
+                        if ul != 0 {
+                            best = if best == 0 { ul } else { uf_union(mut parent, best, ul) }
+                        }
+                    }
+                    if x + 1 < w {
+                        let ur = labels[row - w + x + 1]
+                        if ur != 0 {
+                            best = if best == 0 { ur } else { uf_union(mut parent, best, ur) }
+                        }
+                    }
+                }
+            }
+            if best == 0 {
+                best = next_lab
+                parent.push(next_lab)
+                next_lab += 1
+            }
+            labels[row + x] = best
+        }
+    }
+
+    // Relabel sequentially 1..num_cc and collect stats
+    let remap = Vec.filled(parent.len(), 0u32)
+    let num_cc: u32 = 1
+    for i in 1..parent.len() {
+        let r = uf_find(mut parent, i.to_u32())
+        if remap[r.to_u64()] == 0 {
+            remap[r.to_u64()] = num_cc
+            num_cc += 1
+        }
+        remap[i] = remap[r.to_u64()]
+    }
+
+    let cc_n = num_cc.to_u64()
+    let min_x = Vec.filled(cc_n, w)
+    let min_y = Vec.filled(cc_n, h)
+    let max_x = Vec.filled(cc_n, 0u64)
+    let max_y = Vec.filled(cc_n, 0u64)
+    let area = Vec.filled(cc_n, 0u64)
+
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            let l = labels[row + x]
+            if l == 0 { continue }
+            let nl = remap[l.to_u64()]
+            labels[row + x] = nl
+            let idx = nl.to_u64()
+            if x < min_x[idx] { min_x[idx] = x }
+            if y < min_y[idx] { min_y[idx] = y }
+            if x > max_x[idx] { max_x[idx] = x }
+            if y > max_y[idx] { max_y[idx] = y }
+            area[idx] += 1
+        }
+    }
+
+    let stats = Vec.with_capacity<CcStat>(cc_n)
+    stats.push(CcStat { left: 0, top: 0, width: w, height: h, area: 0 })
+    for i in 1..cc_n {
+        stats.push(CcStat {
+            left: min_x[i]
+            top: min_y[i]
+            width: if area[i] > 0 { max_x[i] - min_x[i] + 1 } else { 0 }
+            height: if area[i] > 0 { max_y[i] - min_y[i] + 1 } else { 0 }
+            area: area[i]
+        })
+    }
+    (cc_n, labels, stats)
+}
+
+@overflow(wrap)
+pub fn dilate_5x5(mask: [u8], h: u64, w: u64) -> Vec<u8> {
+    let tmp = Vec.filled(h * w, 0u8)
+    for y in 0..h {
+        let r = y * w
+        for x in 0..w {
+            let x0 = if x >= 2 { x - 2 } else { 0u64 }
+            let x1 = std.num.min(w, x + 3)
+            let on: u8 = 0
+            for xx in x0..x1 {
+                if mask[r + xx] != 0 { on = 1; break }
+            }
+            tmp[r + x] = on
+        }
+    }
+    let out = Vec.filled(h * w, 0u8)
+    for y in 0..h {
+        let y0 = if y >= 2 { y - 2 } else { 0u64 }
+        let y1 = std.num.min(h, y + 3)
+        let r = y * w
+        for x in 0..w {
+            let on: u8 = 0
+            for yy in y0..y1 {
+                if tmp[yy * w + x] != 0 { on = 1; break }
+            }
+            out[r + x] = on
+        }
+    }
+    out
+}
+
+// 2D integral image [h + 1, w + 1] matching cv2.integral
+@overflow(wrap)
+pub fn integral_u8(bin: [u8], h: u64, w: u64) -> Vec<i32> {
+    let rw = w + 1
+    let ii = Vec.filled((h + 1) * rw, 0i32)
+    for y in 0..h {
+        let row_sum: i32 = 0
+        let sb = y * w
+        let prev = y * rw
+        let cur = (y + 1) * rw
+        for x in 0..w {
+            row_sum += bin[sb + x].to_i32()
+            ii[cur + x + 1] = ii[prev + x + 1] + row_sum
+        }
+    }
+    ii
+}

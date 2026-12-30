@@ -1,0 +1,501 @@
+namespace indra_tiny
+
+// End-to-end indra-tiny OCR pipeline:
+//   orient + deskew -> det (+ adaptive/tiled) -> rec (CTC) -> gutter/split/tidy ->
+//   order + layout -> tsr_split + tsr_rel -> table_verify -> blocks & markdown.
+
+pub struct IndraTiny {
+    pub det: indra_onnx.Session
+    pub rec: indra_onnx.Session
+    pub order: Option<indra_onnx.Session>
+    pub orient: Option<indra_onnx.Session>
+    pub tsr_rel: Option<indra_onnx.Session>
+    pub tsr_split: Option<indra_onnx.Session>
+    pub verifier: Option<TableVerifier>
+    pub meta: MetaConfig
+    pub thumb_h: u64
+    pub thumb_w: u64
+    pub thumb_linear: bool
+    pub threads: u64
+}
+
+priv fn open_opt_session(path: str) -> Option<indra_onnx.Session> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let s = try {
+        indra_onnx.Session.open(path)?
+    } catch {
+        indra_onnx.Error { message } => { fail err("failed to load ${path}: ${message}") }
+        _ => ?
+    }
+    .Some(move s)
+}
+
+pub fn IndraTiny.load(model_dir: str, threads: u64) -> IndraTiny needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let det_p = std.path.join(model_dir, "det.onnx")
+    let rec_p = std.path.join(model_dir, "rec.onnx")
+    let meta_p = std.path.join(model_dir, "meta.json")
+
+    let det = try {
+        indra_onnx.Session.open(det_p)?
+    } catch {
+        indra_onnx.Error { message } => { fail err("failed to load det.onnx: ${message}") }
+        _ => ?
+    }
+    let rec = try {
+        indra_onnx.Session.open(rec_p)?
+    } catch {
+        indra_onnx.Error { message } => { fail err("failed to load rec.onnx: ${message}") }
+        _ => ?
+    }
+    let order = open_opt_session(std.path.join(model_dir, "order.onnx"))?
+    let orient = open_opt_session(std.path.join(model_dir, "orient.onnx"))?
+    let tsr_rel = open_opt_session(std.path.join(model_dir, "tsr_rel.onnx"))?
+    let tsr_split: Option<indra_onnx.Session> = if tsr_rel.is_some() {
+        open_opt_session(std.path.join(model_dir, "tsr_split.onnx"))?
+    } else { .None }
+
+    let ver_p = std.path.join(model_dir, "table_verify.json")
+    let verifier: Option<TableVerifier> = if std.sys.Fs.exists(ver_p)? {
+        .Some(TableVerifier.load(ver_p)?)
+    } else { .None }
+
+    let meta = load_meta(meta_p)?
+    let thumb_h: u64 = 16
+    let thumb_w: u64 = 64
+    if order is .Some(ord_s) {
+        for spec in ord_s.input_specs {
+            if spec.name == "thumbs" && spec.dims.len() >= 5 {
+                if spec.dims[3] > 0 { thumb_h = spec.dims[3].to_u64() }
+                if spec.dims[4] > 0 { thumb_w = spec.dims[4].to_u64() }
+            }
+        }
+    }
+    let thumb_linear = meta.order_thumbs_interp == "linear"
+    let thr = std.num.max(1u64, threads)
+
+    IndraTiny {
+        det
+        rec
+        order
+        orient
+        tsr_rel
+        tsr_split
+        verifier
+        meta
+        thumb_h
+        thumb_w
+        thumb_linear
+        threads: thr
+    }
+}
+
+priv fn orientation_probs(eng: IndraTiny, gray: GrayImage) -> Option<Vec<f32>> needs { std.tasks.Tasks } fails { Error } {
+    let .Some(ori) = eng.orient else { return .None }
+    let feeds: Map<str, indra_onnx.Tensor> = Map.new()
+    feeds.insert("x", orient_input(gray, ORIENT_SIDE))
+    let outs = try {
+        ori.run(move feeds, eng.threads)?
+    } catch {
+        indra_onnx.Error { message } => { fail err("orient.onnx failed: ${message}") }
+    }
+    .Some(outs[0].f.clone())
+}
+
+priv fn turn_page(eng: IndraTiny, gray: GrayImage, k: u64, a_in: f64, small: GrayImage) -> (GrayImage, u64, f64) needs { std.tasks.Tasks } {
+    let q: i64 = if k == VERTICAL_CLS { 1 } else { -(k.to_i64()) }
+    let g = if k == VERTICAL_CLS {
+        rot90(gray, 1)
+    } else if k > 0 {
+        rot90(gray, -(k.to_i64()))
+    } else {
+        gray.clone_img()
+    }
+    let a = if k == 1 || k == 3 || k == VERTICAL_CLS {
+        estimate_skew(rot90(small, q), 800u64, eng.threads)
+    } else { a_in }
+    if std.f64.abs(a) >= DESKEW_MIN {
+        g = rotate_page_affine(g, a, true, eng.threads)
+    } else {
+        a = 0.0
+    }
+    (g, k, a)
+}
+
+priv fn longest_boxes(boxes: [DetBox], limit: u64) -> Vec<DetBox> {
+    let n = boxes.len()
+    let ord = Vec.with_capacity<u64>(n)
+    for i in 0..n { ord.push(i) }
+    ord.sort_by { a, b =>
+        let wa = boxes[a].x1 - boxes[a].x0
+        let wb = boxes[b].x1 - boxes[b].x0
+        if wa > wb { .Less } else if wa < wb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let take = std.num.min(limit, n)
+    let out = Vec.with_capacity<DetBox>(take)
+    for i in 0..take { out.push(boxes[ord[i]]) }
+    out
+}
+
+priv fn mean_rec_conf(eng: IndraTiny, img: GrayImage, boxes: [DetBox]) -> f32 needs { std.tasks.Tasks } fails { Error } {
+    if boxes.is_empty() { return 0.0f32 }
+    let rec = recognize_lines(eng.rec, eng.meta.vocab, img, boxes, eng.meta.rec_height, eng.meta.rec_window, eng.threads)?
+    let sum: f64 = 0.0
+    for r in rec { sum += r.conf.to_f64() }
+    (sum / rec.len().to_f64()).to_f32()
+}
+
+priv fn read_half_turn(eng: IndraTiny, gray: GrayImage, a: f64, small: GrayImage, adaptive: bool) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let (up, _, _) = turn_page(eng, gray, 0, a, small)
+    let (bx_u, _) = detect_all(eng.det, up, eng.meta.det_long_side, adaptive, eng.threads)?
+    let cu = mean_rec_conf(eng, up, longest_boxes(bx_u, SIDEWAYS_LINES))?
+
+    let (dn, _, _) = turn_page(eng, gray, 2, a, small)
+    let (bx_d, _) = detect_all(eng.det, dn, eng.meta.det_long_side, adaptive, eng.threads)?
+    let cd = mean_rec_conf(eng, dn, longest_boxes(bx_d, SIDEWAYS_LINES))?
+
+    if cd > cu { 2u64 } else { 0u64 }
+}
+
+priv fn read_turn(eng: IndraTiny, gray: GrayImage, a: f64, small: GrayImage, probs: [f32], adaptive: bool) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let (up, _, _) = turn_page(eng, gray, 0, a, small)
+    let (bx_u, _) = detect_all(eng.det, up, eng.meta.det_long_side, adaptive, eng.threads)?
+    let s0 = mean_rec_conf(eng, up, longest_boxes(bx_u, SIDEWAYS_LINES))?
+
+    let (ccw, _, _) = turn_page(eng, gray, 3, a, small)
+    let (bx_c, _) = detect_all(eng.det, ccw, eng.meta.det_long_side, adaptive, eng.threads)?
+    let sel = longest_boxes(bx_c, SIDEWAYS_LINES)
+    let s_ccw = mean_rec_conf(eng, ccw, sel)?
+
+    let cw = rot90(ccw, 2)
+    let wf = ccw.w.to_f32()
+    let hf = ccw.h.to_f32()
+    let sel_cw = Vec.with_capacity<DetBox>(sel.len())
+    for b in sel {
+        sel_cw.push(DetBox { x0: wf - b.x1, y0: hf - b.y1, x1: wf - b.x0, y1: hf - b.y0, score: b.score })
+    }
+    let s1 = mean_rec_conf(eng, cw, sel_cw)?
+
+    let side = if probs.len() > VERTICAL_CLS && probs[VERTICAL_CLS] > probs[3] { VERTICAL_CLS } else { 3u64 }
+    let best_k: u64 = 0
+    let best_s = s0
+    if s1 > best_s { best_s = s1; best_k = 1 }
+    if s_ccw > best_s { best_s = s_ccw; best_k = side }
+    if best_s > 0.0f32 { best_k } else { 0u64 }
+}
+
+priv fn line_words_for(box4: Box4, rec: RecLine, vocab: Vocab) -> Vec<Word> {
+    if rec.text.is_empty() { return [] }
+    if rec.toks.is_empty() || vocab.decode_toks(rec.toks) != rec.text {
+        return [Word { box4: round_box_1(box4), text: rec.text.clone() }]
+    }
+    let tws = words_of([box4], [rec.toks.clone()], vocab)
+    let ws = Vec.with_capacity<Word>(tws.len())
+    for w in tws { ws.push(Word { box4: round_box_1(w.box4), text: w.text.clone() }) }
+    ws.sort_by { a, b =>
+        if a.box4.x0 < b.box4.x0 { .Less } else if a.box4.x0 > b.box4.x0 { .Greater } else { .Equal }
+    }
+    ws
+}
+
+pub fn IndraTiny.ocr_gray(eng: IndraTiny, gray: GrayImage, options: OcrOptions) -> Page needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let t0 = std.sys.Clock.now()
+    let small = preview(gray, PREVIEW_SIDE)
+    let a = estimate_skew(small, 800u64, eng.threads)
+
+    let k: u64 = 0
+    if options.has_fixed_rotation {
+        let m = (((options.fixed_rotation / 90) % 4) + 4) % 4
+        k = m.to_u64()
+    } else if options.turn {
+        let probe = if std.f64.abs(a) >= DESKEW_MIN {
+            rotate_page_affine(small, a, true, eng.threads)
+        } else { small.clone_img() }
+        if orientation_probs(eng, probe)? is .Some(p) {
+            let best: u64 = 0
+            for i in 1..p.len() { if p[i] > p[best] { best = i } }
+            k = best
+            if p[k] <= options.orient_min {
+                let sideways = p[1] + p[3] + (if p.len() > VERTICAL_CLS { p[VERTICAL_CLS] } else { 0.0f32 })
+                k = if sideways >= SIDEWAYS_MASS {
+                    read_turn(eng, gray, a, small, p, options.adaptive)?
+                } else { 0u64 }
+            } else if k == 2 {
+                k = read_half_turn(eng, gray, a, small, options.adaptive)?
+            }
+        }
+    }
+    let orient_pre_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+
+    let t1 = std.sys.Clock.now()
+    let (upright, k_out, skew) = turn_page(eng, gray, k, a, small)
+    let orient_ms = orient_pre_ms + (std.sys.Clock.now() - t1).to_f64() / 1_000_000.0
+
+    let t2 = std.sys.Clock.now()
+    let (det_boxes, pictures) = detect_all(eng.det, upright, eng.meta.det_long_side, options.adaptive, eng.threads)?
+    let det_ms = (std.sys.Clock.now() - t2).to_f64() / 1_000_000.0
+
+    let t3 = std.sys.Clock.now()
+    let vertical = k_out == VERTICAL_CLS
+    let rec_raw = recognize_lines(eng.rec, eng.meta.vocab, upright, det_boxes, eng.meta.rec_height, eng.meta.rec_window, eng.threads)?
+    let rec_ms = (std.sys.Clock.now() - t3).to_f64() / 1_000_000.0
+
+    let t4 = std.sys.Clock.now()
+    let cuts = if !det_boxes.is_empty() { gutter_cuts(det_boxes, rec_raw, eng.meta.vocab) } else { [] }
+    let nb: Vec<Box4> = []
+    let nrec: Vec<RecLine> = []
+    for i in 0..det_boxes.len() {
+        let b4 = Box4 { x0: det_boxes[i].x0, y0: det_boxes[i].y0, x1: det_boxes[i].x1, y1: det_boxes[i].y1 }
+        let parts = split_line(b4, rec_raw[i].toks, SPLIT_GAP, cuts[i], eng.meta.vocab)
+        for (bx, tx, tk) in move parts {
+            nb.push(bx)
+            nrec.push(RecLine { text: tx, conf: rec_raw[i].conf, toks: tk })
+        }
+    }
+    let (boxes, rec) = tidy_lines(nb, nrec, eng.meta.vocab.space_id)
+    let n_lines = boxes.len()
+    let texts = Vec.with_capacity<str>(n_lines)
+    for r in rec { texts.push(r.text.clone()) }
+
+    let order: Vec<u64> = []
+    let has_layout = false
+    let cls_logits: Vec<f32> = []
+    let same_logits: Vec<f32> = []
+
+    if n_lines < 2 {
+        order = order_xycut(boxes)
+    } else if eng.order is .Some(ord_sess) {
+        let feeds: Map<str, indra_onnx.Tensor> = Map.new()
+        feeds.insert("feats", line_features(boxes, upright.w, upright.h, texts))
+        feeds.insert("mask", indra_onnx.Tensor { dtype: .Bool, dims: [1, n_lines], f: [], i: Vec.filled(n_lines, 1i64) })
+        let wants_thumbs = false
+        for spec in ord_sess.input_specs { if spec.name == "thumbs" { wants_thumbs = true } }
+        if wants_thumbs {
+            feeds.insert("thumbs", line_thumbs(upright, boxes, eng.thumb_h, eng.thumb_w, eng.thumb_linear))
+            feeds.insert("has_img", indra_onnx.Tensor { dtype: .Float32, dims: [1, n_lines], f: Vec.filled(n_lines, 1.0f32), i: [] })
+        }
+        let outs = try {
+            ord_sess.run(move feeds, eng.threads)?
+        } catch {
+            indra_onnx.Error { message } => { fail err("order.onnx failed: ${message}") }
+        }
+        if outs.len() >= 3 {
+            has_layout = true
+            cls_logits = outs[1].f.clone()
+            same_logits = outs[2].f.clone()
+            if vertical {
+                let xblks = xycut_blocks(boxes, 1.0f32)
+                for xb in xblks { for id in xb { order.push(id) } }
+                same_logits = Vec.filled(n_lines * n_lines, -1.0f32)
+                for xb in xblks {
+                    for ia in xb { for ib in xb { same_logits[ia * n_lines + ib] = 1.0f32 } }
+                }
+                for i in 0..n_lines {
+                    cls_logits[i * N_BLOCK_CLASSES + CLS_TABLE] = -1e4f32
+                    cls_logits[i * N_BLOCK_CLASSES + CLS_FORM] = -1e4f32
+                    cls_logits[i * N_BLOCK_CLASSES + CLS_TOC] = -1e4f32
+                }
+            } else {
+                order = decode_blocks_order(outs[0].f, same_logits, boxes, cls_logits)
+            }
+        } else {
+            order = decode_order(outs[0].f, n_lines, 4u64)
+        }
+    } else {
+        order = order_xycut(boxes)
+    }
+    let order_ms = (std.sys.Clock.now() - t4).to_f64() / 1_000_000.0
+
+    let lines = Vec.with_capacity<Line>(order.len())
+    for i in order {
+        let ws = if options.words { line_words_for(boxes[i], rec[i], eng.meta.vocab) } else { [] }
+        lines.push(Line {
+            box4: round_box_1(boxes[i])
+            text: rec[i].text.clone()
+            conf: round_f32_4(rec[i].conf)
+            words: ws
+        })
+    }
+
+    let table_ms: f64 = 0.0
+    let blocks: Vec<Block> = []
+    let md = ""
+
+    if has_layout {
+        let cells: Vec<Vec<(Box4, str)>> = []
+        let empty_cuts: Vec<f32> = []
+        for i in 0..n_lines {
+            let parts = split_line(boxes[i], rec[i].toks, CELL_GAP, empty_cuts, eng.meta.vocab)
+            let c_row: Vec<(Box4, str)> = []
+            for (bx, tx, _) in move parts { c_row.push((bx, tx)) }
+            cells.push(move c_row)
+        }
+
+        let tables: Map<str, str> = Map.new()
+        if !vertical {
+            if eng.tsr_rel is .Some(rel_s) {
+                let tt0 = std.sys.Clock.now()
+                let blks = split_blocks(order, same_logits, n_lines)
+                for blk in blks {
+                    if blk.len() < 2 || block_dominant_class(cls_logits, blk) != CLS_TABLE { continue }
+                    let bb = Vec.with_capacity<Box4>(blk.len())
+                    let bt: Vec<Vec<Tok>> = []
+                    for i in blk {
+                        bb.push(boxes[i])
+                        bt.push(rec[i].toks.clone())
+                    }
+                    let html_opt = read_table_rel(rel_s, eng.tsr_split, upright, bb, bt, eng.meta.vocab, eng.meta.tsr_rel_span, eng.threads)?
+                    if html_opt is .Some(h) {
+                        tables.insert(block_key(blk), move h)
+                    }
+                }
+                table_ms = (std.sys.Clock.now() - tt0).to_f64() / 1_000_000.0
+            }
+            if eng.verifier is .Some(ver) {
+                let (new_cls, new_tab) = ver.apply(boxes, texts, order, cls_logits, same_logits, cells, tables, upright)
+                cls_logits = move new_cls
+                tables = move new_tab
+            }
+        }
+
+        blocks = page_blocks(boxes, texts, order, cls_logits, same_logits)
+        let active_pics: Vec<Box4> = if vertical { [] } else { pictures.clone() }
+        md = page_markdown(boxes, texts, order, cls_logits, same_logits, options.furniture, cells, active_pics, tables)
+
+        if !active_pics.is_empty() {
+            for p in active_pics {
+                let cy = 0.5f32 * (p.y0 + p.y1)
+                let at = blocks.len()
+                for j in 0..blocks.len() {
+                    let bb = blocks[j].bbox
+                    if 0.5f32 * (bb.y0 + bb.y1) > cy && std.f32.min(p.x1, bb.x1) > std.f32.max(p.x0, bb.x0) {
+                        at = j
+                        break
+                    }
+                }
+                let new_blks: Vec<Block> = []
+                for j in 0..at {
+                    new_blks.push(Block { label: blocks[j].label.clone(), bbox: blocks[j].bbox, text: blocks[j].text.clone() })
+                }
+                new_blks.push(Block { label: "Picture", bbox: round_box_1(p), text: "" })
+                for j in at..blocks.len() {
+                    new_blks.push(Block { label: blocks[j].label.clone(), bbox: blocks[j].bbox, text: blocks[j].text.clone() })
+                }
+                blocks = move new_blks
+            }
+        }
+    } else {
+        md = std.text.join(texts, "\n")
+    }
+
+    // Map boxes back to un-deskewed page if skew != 0
+    if skew != 0.0 {
+        for i in 0..lines.len() {
+            lines[i].box4 = unrotate_box(lines[i].box4, skew, upright.w, upright.h)
+            for j in 0..lines[i].words.len() {
+                lines[i].words[j].box4 = unrotate_box(lines[i].words[j].box4, skew, upright.w, upright.h)
+            }
+        }
+        for i in 0..blocks.len() {
+            blocks[i].bbox = unrotate_box(blocks[i].bbox, skew, upright.w, upright.h)
+        }
+    }
+    if vertical {
+        let wf = upright.h.to_f32()
+        for i in 0..lines.len() {
+            let b = lines[i].box4
+            lines[i].box4 = Box4 { x0: wf - b.y1, y0: b.x0, x1: wf - b.y0, y1: b.x1 }
+            for j in 0..lines[i].words.len() {
+                let wb = lines[i].words[j].box4
+                lines[i].words[j].box4 = Box4 { x0: wf - wb.y1, y0: wb.x0, x1: wf - wb.y0, y1: wb.x1 }
+            }
+        }
+        for i in 0..blocks.len() {
+            let b = blocks[i].bbox
+            blocks[i].bbox = Box4 { x0: wf - b.y1, y0: b.x0, x1: wf - b.y0, y1: b.x1 }
+        }
+    }
+
+    let total_ms = orient_ms + det_ms + rec_ms + order_ms + table_ms
+    let timings = Timings {
+        orient_ms
+        det_ms
+        rec_ms
+        order_ms
+        table_ms
+        total_ms
+    }
+    Page {
+        lines
+        blocks
+        markdown: md
+        rotation: if vertical { 0i64 } else { (90 * k_out).to_i64() }
+        skew: round_f64_2(skew)
+        vertical
+        timings
+    }
+}
+
+pub fn IndraTiny.ocr_bytes(eng: IndraTiny, bytes: [u8], options: OcrOptions) -> Page needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let gray = decode_gray(bytes)?
+    eng.ocr_gray(gray, options)?
+}
+
+pub fn IndraTiny.ocr_file(eng: IndraTiny, path: str, options: OcrOptions) -> Page needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let gray = load_gray(path)?
+    eng.ocr_gray(gray, options)?
+}
+
+// Clean JSON output matching Python indra-ocr --format json
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+}
+
+priv fn push_box_json(mut b: std.bytes.Bytes, bx: Box4) {
+    b.push_str("[${bx.x0},${bx.y0},${bx.x1},${bx.y1}]")
+}
+
+pub fn page_to_json(p: Page) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    b.push_str("{\"rotation\":${p.rotation},\"skew\":${p.skew},\"vertical\":${p.vertical},\"markdown\":")
+    push_json_str(mut b, p.markdown)
+    b.push_str(",\"text\":")
+    push_json_str(mut b, p.text())
+    b.push_str(",\"timings\":{\"orient_ms\":${p.timings.orient_ms},\"det_ms\":${p.timings.det_ms},\"rec_ms\":${p.timings.rec_ms},\"order_ms\":${p.timings.order_ms},\"table_ms\":${p.timings.table_ms},\"total_ms\":${p.timings.total_ms}}")
+    b.push_str(",\"lines\":[")
+    for i in 0..p.lines.len() {
+        if i > 0 { b.push_byte(44u8) }
+        let ln = p.lines[i]
+        b.push_str("{\"box\":")
+        push_box_json(mut b, ln.box4)
+        b.push_str(",\"text\":")
+        push_json_str(mut b, ln.text)
+        b.push_str(",\"conf\":${ln.conf}")
+        if !ln.words.is_empty() {
+            b.push_str(",\"words\":[")
+            for j in 0..ln.words.len() {
+                if j > 0 { b.push_byte(44u8) }
+                b.push_str("{\"box\":")
+                push_box_json(mut b, ln.words[j].box4)
+                b.push_str(",\"text\":")
+                push_json_str(mut b, ln.words[j].text)
+                b.push_byte(125u8)
+            }
+            b.push_byte(93u8)
+        }
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"blocks\":[")
+    for i in 0..p.blocks.len() {
+        if i > 0 { b.push_byte(44u8) }
+        let blk = p.blocks[i]
+        b.push_str("{\"label\":")
+        push_json_str(mut b, blk.label)
+        b.push_str(",\"bbox\":")
+        push_box_json(mut b, blk.bbox)
+        b.push_str(",\"text\":")
+        push_json_str(mut b, blk.text)
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}

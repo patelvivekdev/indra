@@ -1,0 +1,5 @@
+Package {
+    name: "indra_onnx"
+    caps: [.Scheduler]
+    test_caps: [.Fs, .Scheduler]
+}

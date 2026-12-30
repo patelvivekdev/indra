@@ -1,0 +1,171 @@
+namespace indra_onnx
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+}
+
+pub fn err(message: str) -> Error {
+    Error { message: message.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DType {
+    Float32
+    Int64
+    Bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Act {
+    None
+    Relu
+    HardSwish
+    SiLU
+}
+
+pub struct Tensor {
+    pub dtype: DType
+    pub dims: Vec<u64>
+    pub f: Vec<f32>
+    pub i: Vec<i64>
+    pub was_f16: bool = false
+}
+
+pub fn numel(dims: [u64]) -> u64 {
+    let n: u64 = 1
+    for d in dims {
+        n *= d
+    }
+    n
+}
+
+pub fn strides_of(dims: [u64]) -> Vec<u64> {
+    let r = dims.len()
+    let out = Vec.filled(r, 1u64)
+    if r <= 1 { return out }
+    let acc: u64 = 1
+    let j = r - 1
+    while j > 0 {
+        out[j] = acc
+        acc *= dims[j]
+        j -= 1
+    }
+    out[0] = acc
+    out
+}
+
+pub fn Tensor.from_f32(move dims: Vec<u64>, move data: Vec<f32>) -> Tensor fails { Error } {
+    let n = numel(dims)
+    if data.len() != n {
+        fail err("from_f32: shape expects $n elements, got ${data.len()}")
+    }
+    Tensor { dtype: .Float32, dims, f: data, i: [] }
+}
+
+pub fn Tensor.from_i64(move dims: Vec<u64>, move data: Vec<i64>) -> Tensor fails { Error } {
+    let n = numel(dims)
+    if data.len() != n {
+        fail err("from_i64: shape expects $n elements, got ${data.len()}")
+    }
+    Tensor { dtype: .Int64, dims, f: [], i: data }
+}
+
+pub fn Tensor.from_bool(move dims: Vec<u64>, move data: Vec<bool>) -> Tensor fails { Error } {
+    let n = numel(dims)
+    if data.len() != n {
+        fail err("from_bool: shape expects $n elements, got ${data.len()}")
+    }
+    let out = Vec.with_capacity<i64>(n)
+    for b in data {
+        out.push(if b { 1 } else { 0 })
+    }
+    Tensor { dtype: .Bool, dims, f: [], i: out }
+}
+
+pub fn Tensor.zeros_f32(move dims: Vec<u64>) -> Tensor {
+    let n = numel(dims)
+    Tensor { dtype: .Float32, dims, f: Vec.filled(n, 0.0f32), i: [] }
+}
+
+pub fn Tensor.zeros_i64(move dims: Vec<u64>) -> Tensor {
+    let n = numel(dims)
+    Tensor { dtype: .Int64, dims, f: [], i: Vec.filled(n, 0i64) }
+}
+
+pub fn Tensor.zeros_bool(move dims: Vec<u64>) -> Tensor {
+    let n = numel(dims)
+    Tensor { dtype: .Bool, dims, f: [], i: Vec.filled(n, 0i64) }
+}
+
+pub fn Tensor.len(t: Tensor) -> u64 {
+    if t.dtype is .Float32 { t.f.len() } else { t.i.len() }
+}
+
+pub fn Tensor.rank(t: Tensor) -> u64 {
+    t.dims.len()
+}
+
+pub fn Tensor.clone_tensor(t: Tensor) -> Tensor {
+    Tensor {
+        dtype: t.dtype
+        dims: t.dims.clone()
+        f: t.f.clone()
+        i: t.i.clone()
+        was_f16: t.was_f16
+    }
+}
+
+pub fn Tensor.empty() -> Tensor {
+    Tensor { dtype: .Float32, dims: [0u64], f: [], i: [] }
+}
+
+pub fn broadcast_shape(a: [u64], b: [u64]) -> Vec<u64> fails { Error } {
+    let ra = a.len()
+    let rb = b.len()
+    let r = std.num.max(ra, rb)
+    let out = Vec.filled(r, 1u64)
+    for k in 0..r {
+        let da = if k + ra >= r { a[k + ra - r] } else { 1u64 }
+        let db = if k + rb >= r { b[k + rb - r] } else { 1u64 }
+        if da != db && da != 1 && db != 1 {
+            fail err("cannot broadcast shapes ($da vs $db)")
+        }
+        out[k] = if da == 0 || db == 0 { 0u64 } else { std.num.max(da, db) }
+    }
+    out
+}
+
+pub fn broadcast_strides(src: [u64], dst: [u64]) -> Vec<u64> {
+    let rs = src.len()
+    let rd = dst.len()
+    let st = strides_of(src)
+    let out = Vec.filled(rd, 0u64)
+    let off = rd - rs
+    for k in 0..rs {
+        if src[k] == dst[off + k] && src[k] > 1 {
+            out[off + k] = st[k]
+        } else {
+            out[off + k] = 0u64
+        }
+    }
+    out
+}
+
+pub fn norm_axis(axis: i64, rank: u64) -> u64 fails { Error } {
+    let r = rank.to_i64()
+    let a = if axis < 0 { axis + r } else { axis }
+    if a < 0 || a >= r {
+        fail err("axis $axis out of range for rank $rank")
+    }
+    a.to_u64()
+}
+
+pub fn norm_axis_inclusive(axis: i64, rank: u64) -> u64 fails { Error } {
+    let r = rank.to_i64()
+    let a = if axis < 0 { axis + r + 1 } else { axis }
+    if a < 0 || a > r {
+        fail err("axis $axis out of range for rank $rank")
+    }
+    a.to_u64()
+}

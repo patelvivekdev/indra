@@ -1,0 +1,9 @@
+Package {
+    name: "indra_tiny_cli"
+    entry: "indra_tiny_cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "indra_tiny", caps: [.Fs, .Clock, .Scheduler] }
+        Dep { name: "indra_onnx", caps: [.Scheduler] }
+    ]
+}

@@ -1,0 +1,756 @@
+namespace indra_tiny
+
+// Line splitting, tidying, reading-order features/thumbnails, average-linkage
+// clustering, XY-cut, and block-level reading order decoding matching
+// indra_ocr.order_post and indra_ocr.pipeline.
+
+pub const SPLIT_GAP: f32 = 3.0f32
+pub const CELL_GAP: f32 = 1.8f32
+pub const GUTTER_GAP: f32 = 1.6f32
+pub const GUTTER_EDGES: u64 = 3
+pub const MARKER_GAP: f32 = 2.5f32
+
+pub fn gutter_cuts(boxes: [DetBox], rec: [RecLine], vocab: Vocab) -> Vec<Vec<f32>> {
+    let n = boxes.len()
+    let cuts = Vec.with_capacity<Vec<f32>>(n)
+    for i in 0..n {
+        let b = boxes[i]
+        let h = std.f32.max(1.0f32, b.y1 - b.y0)
+        let xs: Vec<f32> = []
+        for tk in rec[i].toks {
+            if !vocab.is_space(tk.id) { xs.push(tk.x) }
+        }
+        let mine: Vec<f32> = []
+        if xs.len() >= 2 {
+            for k in 0..(xs.len() - 1) {
+                let a = xs[k]
+                let c = xs[k + 1]
+                if c - a <= GUTTER_GAP * h { continue }
+                let gl = a + 0.35f32 * h
+                let gr = c - 0.35f32 * h
+                let near_cnt: u64 = 0
+                for j in 0..n {
+                    if j == i { continue }
+                    if std.f32.abs(boxes[j].x1 - gl) < 0.5f32 * h || std.f32.abs(boxes[j].x0 - gr) < 0.5f32 * h {
+                        near_cnt += 1
+                    }
+                }
+                if near_cnt >= GUTTER_EDGES {
+                    mine.push(0.5f32 * (a + c))
+                }
+            }
+        }
+        cuts.push(move mine)
+    }
+    cuts
+}
+
+pub fn split_line(box4: Box4, toks: [Tok], gap: f32, at: [f32], vocab: Vocab) -> Vec<(Box4, str, Vec<Tok>)> {
+    let h = std.f32.max(1.0f32, box4.y1 - box4.y0)
+    let sorted_at = Vec.with_capacity<f32>(at.len())
+    for v in at { sorted_at.push(v) }
+    sorted_at.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+    let segs: Vec<Vec<Tok>> = [[]]
+    let has_prev = false
+    let prev: f32 = 0.0f32
+    for tk in toks {
+        let x = tk.x
+        if !vocab.is_space(tk.id) {
+            let do_cut = false
+            if has_prev {
+                if x - prev > gap * h {
+                    do_cut = true
+                } else {
+                    for c in sorted_at {
+                        if prev < c && c < x { do_cut = true; break }
+                    }
+                }
+            }
+            if do_cut { segs.push([]) }
+            prev = x
+            has_prev = true
+        }
+        segs[segs.len() - 1].push(tk)
+    }
+
+    if segs.len() == 1 {
+        let tcopy = Vec.with_capacity<Tok>(toks.len())
+        for tk in toks { tcopy.push(tk) }
+        return [(box4, vocab.decode_toks(toks), tcopy)]
+    }
+
+    let out: Vec<(Box4, str, Vec<Tok>)> = []
+    for sg in move segs {
+        let text = vocab.decode_toks(sg).trim()
+        let has_x = false
+        let mnx: f32 = 1e30f32
+        let mxx: f32 = -1e30f32
+        for tk in sg {
+            if !vocab.is_space(tk.id) {
+                has_x = true
+                if tk.x < mnx { mnx = tk.x }
+                if tk.x > mxx { mxx = tk.x }
+            }
+        }
+        if !text.is_empty() && has_x {
+            let bx = Box4 {
+                x0: std.f32.max(box4.x0, mnx - 0.35f32 * h)
+                y0: box4.y0
+                x1: std.f32.min(box4.x1, mxx + 0.35f32 * h)
+                y1: box4.y1
+            }
+            out.push((bx, move text, move sg))
+        }
+    }
+    out
+}
+
+priv fn is_leader_cp(c: u32) -> bool {
+    c == 0x2Eu32 || c == 0xB7u32 || c == 0x2026u32 || c == 0x2025u32
+        || c == 0x5Fu32 || c == 0x2Du32 || c == 0x2013u32 || c == 0x2014u32 || c == 0x3Du32
+}
+
+priv fn is_dash_cp(c: u32) -> bool {
+    c == 0x2Du32 || c == 0x2013u32 || c == 0x2014u32
+}
+
+priv fn is_bullet_str(s: str) -> bool {
+    let cnt: u64 = 0
+    let ch: u32 = 0
+    for c in s.chars() { ch = cp_u32(c); cnt += 1 }
+    if cnt != 1 { return false }
+    ch == 0x2022u32 || ch == 0x25E6u32 || ch == 0x25AAu32 || ch == 0x25ABu32
+        || ch == 0x25CFu32 || ch == 0x25CBu32 || ch == 0x25A0u32 || ch == 0x25A1u32
+        || ch == 0x2023u32 || ch == 0x2043u32 || ch == 0x2219u32 || ch == 0x2Au32
+}
+
+priv fn is_roman_cp(c: u32) -> bool {
+    c == 0x69u32 || c == 0x76u32 || c == 0x78u32 || c == 0x6Cu32 || c == 0x63u32
+        || c == 0x49u32 || c == 0x56u32 || c == 0x58u32 || c == 0x4Cu32 || c == 0x43u32
+}
+
+priv fn is_ascii_letter_cp(c: u32) -> bool {
+    (c >= 0x41u32 && c <= 0x5Au32) || (c >= 0x61u32 && c <= 0x7Au32)
+}
+
+// Matches (\d{1,3}|[A-Za-z])[.)] | \((\d{1,3}|[A-Za-z]|[ivxlcIVXLC]{1,5})\)
+priv fn is_enumerator(s: str) -> bool {
+    let n = s.len()
+    if n < 2 { return false }
+    if s.byte(0) == 40u8 && s.byte(n - 1) == 41u8 {
+        let inner = s[1..n - 1]
+        let il = inner.len()
+        if il == 0 { return false }
+        let all_d = il <= 3
+        let all_r = il <= 5
+        for i in 0..il {
+            let c = inner.byte(i).to_u32()
+            if !is_digit_cp(c) { all_d = false }
+            if !is_roman_cp(c) { all_r = false }
+        }
+        return all_d || all_r || (il == 1 && is_ascii_letter_cp(inner.byte(0).to_u32()))
+    }
+    let last = s.byte(n - 1)
+    if last == 46u8 || last == 41u8 {
+        let inner = s[0..n - 1]
+        let il = inner.len()
+        if il == 1 && is_ascii_letter_cp(inner.byte(0).to_u32()) { return true }
+        if il >= 1 && il <= 3 {
+            let all_d = true
+            for i in 0..il {
+                if !is_digit_cp(inner.byte(i).to_u32()) { all_d = false }
+            }
+            if all_d { return true }
+        }
+    }
+    false
+}
+
+pub fn tidy_lines(boxes_in: [Box4], rec_in: [RecLine], space_id: i64) -> (Vec<Box4>, Vec<RecLine>) {
+    let n = rec_in.len()
+    let boxes = Vec.with_capacity<Box4>(n)
+    let rec = Vec.with_capacity<RecLine>(n)
+    for i in 0..n {
+        boxes.push(boxes_in[i])
+        rec.push(rec_in[i].clone_rec())
+    }
+    let keep = Vec.filled(n, true)
+
+    // 1. Drop leader lines
+    for i in 0..n {
+        let core_cnt: u64 = 0
+        let all_leader = true
+        let has_dash = false
+        for c in rec[i].text.chars() {
+            if c == 32u32 { continue }
+            core_cnt += 1
+            if !is_leader_cp(c) { all_leader = false; break }
+            if is_dash_cp(c) { has_dash = true }
+        }
+        if core_cnt > 0 && all_leader {
+            let w = boxes[i].x1 - boxes[i].x0
+            let h = boxes[i].y1 - boxes[i].y0
+            if core_cnt >= 3 || w >= 3.0f32 * h || !has_dash {
+                keep[i] = false
+            }
+        }
+    }
+
+    // 2. Merge lone bullets/enumerators into the item line immediately to their right
+    for i in 0..n {
+        if !keep[i] { continue }
+        let t = rec[i].text.trim()
+        if !(is_bullet_str(t) || is_enumerator(t)) { continue }
+        let hi = boxes[i].y1 - boxes[i].y0
+        let best: i64 = -1
+        let best_gap: f32 = 1e30f32
+        for j in 0..n {
+            if j == i || !keep[j] || rec[j].text.trim().is_empty() { continue }
+            let hj = boxes[j].y1 - boxes[j].y0
+            let ov = std.f32.min(boxes[i].y1, boxes[j].y1) - std.f32.max(boxes[i].y0, boxes[j].y0)
+            if ov < 0.5f32 * std.f32.min(hi, hj) { continue }
+            let gap = boxes[j].x0 - boxes[i].x1
+            if gap >= -0.3f32 * hi && gap <= MARKER_GAP * std.f32.max(hi, hj) {
+                if best < 0 || gap < best_gap {
+                    best = j.to_i64()
+                    best_gap = gap
+                }
+            }
+        }
+        if best < 0 { continue }
+        let bi = best.to_u64()
+        let new_toks: Vec<Tok> = []
+        if !rec[i].toks.is_empty() && !rec[bi].toks.is_empty() && space_id >= 0 {
+            for tk in rec[i].toks { new_toks.push(tk) }
+            let mx = 0.5f32 * (boxes[i].x1 + boxes[bi].x0)
+            new_toks.push(Tok { id: space_id, x: mx })
+            for tk in rec[bi].toks { new_toks.push(tk) }
+        } else {
+            for tk in rec[bi].toks { new_toks.push(tk) }
+        }
+        let tj = rec[bi].text.trim()
+        rec[bi] = RecLine { text: "${t} ${tj}", conf: rec[bi].conf, toks: new_toks }
+        boxes[bi] = Box4 {
+            x0: std.f32.min(boxes[i].x0, boxes[bi].x0)
+            y0: std.f32.min(boxes[i].y0, boxes[bi].y0)
+            x1: std.f32.max(boxes[i].x1, boxes[bi].x1)
+            y1: std.f32.max(boxes[i].y1, boxes[bi].y1)
+        }
+        keep[i] = false
+    }
+
+    let out_b: Vec<Box4> = []
+    let out_r: Vec<RecLine> = []
+    for i in 0..n {
+        if keep[i] {
+            out_b.push(boxes[i])
+            out_r.push(rec[i].clone_rec())
+        }
+    }
+    (out_b, out_r)
+}
+
+priv fn is_sentence_end_cp(c: u32) -> bool {
+    c == 0x2Eu32 || c == 0x21u32 || c == 0x3Fu32 || c == 0x3Au32 || c == 0x3Bu32
+        || c == 0x3002u32 || c == 0xFF01u32 || c == 0xFF1Fu32 || c == 0xFF1Au32 || c == 0xFF1Bu32 || c == 0xFF0Eu32
+}
+
+priv fn is_list_start_cp(c: u32) -> bool {
+    c == 0x2022u32 || c == 0x2Du32 || c == 0x2013u32 || c == 0x25AAu32 || c == 0x25E6u32
+        || c == 0x2Au32 || c == 0xB7u32 || c == 0x2192u32
+}
+
+// [1, N, 16] float32 features matching indra_ocr.order_post.line_features
+pub fn line_features(boxes: [Box4], page_w: u64, page_h: u64, texts: [str]) -> indra_onnx.Tensor {
+    let n = boxes.len()
+    let out = Vec.filled(n * 16, 0.0f32)
+    if n == 0 {
+        return indra_onnx.Tensor { dtype: .Float32, dims: [1, 0, 16], f: out, i: [] }
+    }
+    let wf = page_w.to_f32()
+    let hf = page_h.to_f32()
+    let hs = Vec.with_capacity<f32>(n)
+    for b in boxes { hs.push(std.f32.max(b.y1 - b.y0, 1e-3f32)) }
+    let med_h = median_f32(hs)
+
+    for i in 0..n {
+        let b = boxes[i]
+        let w = std.f32.max(b.x1 - b.x0, 1e-3f32)
+        let h = hs[i]
+        let off = i * 16
+        out[off] = b.x0 / wf
+        out[off + 1] = b.y0 / hf
+        out[off + 2] = b.x1 / wf
+        out[off + 3] = b.y1 / hf
+        out[off + 4] = (b.x0 + b.x1) / (2.0f32 * wf)
+        out[off + 5] = (b.y0 + b.y1) / (2.0f32 * hf)
+        out[off + 6] = w / wf
+        out[off + 7] = std.f32.ln(h / med_h)
+        out[off + 8] = std.f32.ln(w / h) / 4.0f32
+        out[off + 9] = med_h / hf * 20.0f32
+
+        let t = texts[i].trim()
+        if !t.is_empty() {
+            let dlen = display_len(t)
+            let ccnt = str_char_count(t)
+            let ndig: u64 = 0
+            for c in t.chars() { if is_digit_cp(c) { ndig += 1 } }
+            let fc = first_char(t)
+            let lc = last_char(t)
+            let num_pref = false
+            if ccnt > 3 {
+                // t[:3].rstrip(".)").isdigit()
+                let p_end = std.num.min(3u64, t.len())
+                // take up to 3 chars
+                let p_chars: Vec<u32> = []
+                for c in t.chars() {
+                    if p_chars.len() < 3 { p_chars.push(cp_u32(c)) } else { break }
+                }
+                let pe = p_chars.len()
+                while pe > 0 && (p_chars[pe - 1] == 0x2Eu32 || p_chars[pe - 1] == 0x29u32) { pe -= 1 }
+                if pe > 0 {
+                    let all_d = true
+                    for k in 0..pe { if !is_digit_cp(p_chars[k]) { all_d = false } }
+                    num_pref = all_d
+                }
+                let _ = p_end
+            }
+            out[off + 10] = (std.f64.ln(1.0 + dlen.to_f64()) / 5.0).to_f32()
+            out[off + 11] = ndig.to_f32() / ccnt.to_f32()
+            out[off + 12] = if is_list_start_cp(fc) || num_pref { 1.0f32 } else { 0.0f32 }
+            out[off + 13] = if lc == 0x2Du32 { 1.0f32 } else { 0.0f32 }
+            out[off + 14] = if is_sentence_end_cp(lc) { 1.0f32 } else { 0.0f32 }
+            out[off + 15] = if is_upper_cp(fc) { 1.0f32 } else { 0.0f32 }
+        }
+    }
+    indra_onnx.Tensor { dtype: .Float32, dims: [1, n, 16], f: out, i: [] }
+}
+
+// [1, N, 1, th, tw] float32 line thumbnails matching pipeline.line_thumbs
+pub fn line_thumbs(gray: GrayImage, boxes: [Box4], th: u64, tw: u64, use_linear: bool) -> indra_onnx.Tensor {
+    let n = boxes.len()
+    let plane = th * tw
+    let out = Vec.filled(n * plane, 0.0f32)
+    let hf = gray.h.to_f32()
+    let wf = gray.w.to_f32()
+    let inv = 1.0f32 / 255.0f32
+
+    for i in 0..n {
+        let b = boxes[i]
+        let h = std.f32.max(2.0f32, b.y1 - b.y0)
+        let a = std.f32.max(0.0f32, b.y0 - 0.25f32 * h).to_u64()
+        let z = std.f32.min(hf, b.y1 + 0.25f32 * h).to_u64()
+        let c = std.f32.max(0.0f32, b.x0).to_u64()
+        let d = std.f32.min(wf, b.x1).to_u64()
+        if z <= a + 1 || d <= c { continue }
+        let ch = z - a
+        let cw = d - c
+        let crop_d = Vec.with_capacity<u8>(ch * cw)
+        for y in a..z {
+            let srow = y * gray.w
+            for x in c..d { crop_d.push(gray.data[srow + x]) }
+        }
+        let crop = GrayImage { h: ch, w: cw, data: crop_d }
+        let w = std.num.max(1u64, std.num.min(tw, std.f64.round(cw.to_f64() * th.to_f64() / ch.to_f64()).to_u64()))
+        let r = if use_linear { resize_linear(crop, w, th) } else { resize_area(crop, w, th) }
+        let base = i * plane
+        for y in 0..th {
+            let srow = y * w
+            let drow = base + y * tw
+            for x in 0..w {
+                out[drow + x] = (255.0f32 - r.data[srow + x].to_f32()) * inv
+            }
+        }
+    }
+    indra_onnx.Tensor { dtype: .Float32, dims: [1, n, 1, th, tw], f: out, i: [] }
+}
+
+// Average-linkage clustering matching indra_ocr.order_post._cluster (O(N^2))
+@overflow(wrap)
+pub fn cluster_avg_linkage(logits: [f32], n: u64) -> Vec<Vec<u64>> {
+    if n == 0 { return [] }
+    if n == 1 { return [[0u64]] }
+    let neg_inf: f64 = -1e300
+    let s_mat = Vec.with_capacity<f64>(n * n)
+    let m_mat = Vec.with_capacity<f64>(n * n)
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                s_mat.push(0.0)
+                m_mat.push(neg_inf)
+            } else {
+                let v = logits[i * n + j].to_f64()
+                s_mat.push(v)
+                m_mat.push(v)
+            }
+        }
+    }
+    let size = Vec.filled(n, 1.0f64)
+    let alive = Vec.filled(n, true)
+    let members: Vec<Vec<u64>> = []
+    for i in 0..n { members.push([i]) }
+
+    let best = Vec.filled(n, 0u64)
+    let best_v = Vec.filled(n, neg_inf)
+    for i in 0..n {
+        let bi: u64 = 0
+        let bv = neg_inf
+        let row = i * n
+        for j in 0..n {
+            if m_mat[row + j] > bv {
+                bv = m_mat[row + j]
+                bi = j
+            }
+        }
+        best[i] = bi
+        best_v[i] = bv
+    }
+
+    for _ in 0..(n - 1) {
+        let a: u64 = 0
+        let av = neg_inf
+        for i in 0..n {
+            if alive[i] && best_v[i] > av {
+                av = best_v[i]
+                a = i
+            }
+        }
+        if av <= 0.0 { break }
+        let b = best[a]
+        if a > b { let t = a; a = b; b = t }
+
+        // Merge b into a
+        let ra = a * n
+        let rb = b * n
+        for j in 0..n {
+            s_mat[ra + j] += s_mat[rb + j]
+        }
+        for i in 0..n {
+            s_mat[i * n + a] += s_mat[i * n + b]
+        }
+        s_mat[ra + a] = 0.0
+        size[a] += size[b]
+        alive[b] = false
+        let mb = members[b].clone()
+        for m_el in mb { members[a].push(m_el) }
+        members[b] = []
+
+        // Update mean matrix row/col for a and kill b
+        let ba: u64 = 0
+        let bav = neg_inf
+        for j in 0..n {
+            let v = if alive[j] && j != a { s_mat[ra + j] / (size[a] * size[j]) } else { neg_inf }
+            m_mat[ra + j] = v
+            m_mat[j * n + a] = v
+            m_mat[rb + j] = neg_inf
+            m_mat[j * n + b] = neg_inf
+            if v > bav { bav = v; ba = j }
+        }
+        best_v[b] = neg_inf
+        best[a] = ba
+        best_v[a] = bav
+
+        // Update other alive rows
+        for j in 0..n {
+            if !alive[j] || j == a { continue }
+            if best[j] == a || best[j] == b {
+                let bj: u64 = 0
+                let bjv = neg_inf
+                let rj = j * n
+                for k in 0..n {
+                    if m_mat[rj + k] > bjv { bjv = m_mat[rj + k]; bj = k }
+                }
+                best[j] = bj
+                best_v[j] = bjv
+            } else if m_mat[ra + j] > best_v[j] {
+                best[j] = a
+                best_v[j] = m_mat[ra + j]
+            }
+        }
+    }
+
+    let out: Vec<Vec<u64>> = []
+    for i in 0..n {
+        if alive[i] {
+            let g = members[i].clone()
+            g.sort()
+            out.push(move g)
+        }
+    }
+    out
+}
+
+// Insertion local search matching indra_ocr.order_post.decode_order
+@overflow(wrap)
+pub fn decode_order(a: [f32], n: u64, sweeps: u64) -> Vec<u64> {
+    if n <= 1 {
+        let r: Vec<u64> = []
+        for i in 0..n { r.push(i) }
+        return r
+    }
+    // lp[i, j] = -logaddexp(0, -a[i, j]) = -softplus(-a[i, j])
+    let lp = Vec.with_capacity<f64>(n * n)
+    for k in 0..(n * n) {
+        let v = -a[k].to_f64()
+        let sp = if v > 30.0 { v } else if v < -30.0 { 0.0 } else { std.f64.ln(1.0 + std.f64.exp(v)) }
+        lp.push(-sp)
+    }
+
+    let score = Vec.filled(n, 0.0f64)
+    for i in 0..n {
+        let rs = 0.0
+        let cs = 0.0
+        for j in 0..n {
+            rs += lp[i * n + j]
+            cs += lp[j * n + i]
+        }
+        score[i] = -rs + cs
+    }
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { i, j =>
+        if score[i] < score[j] { .Less } else if score[i] > score[j] { .Greater } else if i < j { .Less } else if i > j { .Greater } else { .Equal }
+    }
+
+    let rest = Vec.filled(n - 1, 0u64)
+    let pref = Vec.filled(n, 0.0f64)
+    let suff = Vec.filled(n, 0.0f64)
+
+    for _ in 0..sweeps {
+        let improved = false
+        let snap = order.clone()
+        for x in snap {
+            let cur: u64 = 0
+            let ri: u64 = 0
+            for pos in 0..n {
+                if order[pos] == x {
+                    cur = pos
+                } else {
+                    rest[ri] = order[pos]
+                    ri += 1
+                }
+            }
+            pref[0] = 0.0
+            for k in 0..(n - 1) {
+                pref[k + 1] = pref[k] + lp[rest[k] * n + x]
+            }
+            suff[n - 1] = 0.0
+            let kk = n - 1
+            while kk > 0 {
+                kk -= 1
+                suff[kk] = suff[kk + 1] + lp[x * n + rest[kk]]
+            }
+            let best_k: u64 = 0
+            let best_g = pref[0] + suff[0]
+            for k in 1..n {
+                let g = pref[k] + suff[k]
+                if g > best_g {
+                    best_g = g
+                    best_k = k
+                }
+            }
+            let cur_g = pref[cur] + suff[cur]
+            if best_g > cur_g + 1e-6 {
+                for p in 0..best_k { order[p] = rest[p] }
+                order[best_k] = x
+                for p in best_k..(n - 1) { order[p + 1] = rest[p] }
+                improved = true
+            }
+        }
+        if !improved { break }
+    }
+    order
+}
+
+pub fn order_top_down(boxes: [Box4]) -> Vec<u64> {
+    let n = boxes.len()
+    if n == 0 { return [] }
+    let hs = Vec.with_capacity<f32>(n)
+    let cys = Vec.with_capacity<f32>(n)
+    for b in boxes {
+        hs.push(b.y1 - b.y0)
+        cys.push(0.5f32 * (b.y0 + b.y1))
+    }
+    let h = median_f32(hs)
+    let denom = std.f32.max(h * 0.5f32, 1e-3f32)
+    let keys_row = Vec.with_capacity<i64>(n)
+    for i in 0..n {
+        keys_row.push(std.f64.round((cys[i] / denom).to_f64()).to_i64())
+    }
+    let idx = Vec.with_capacity<u64>(n)
+    for i in 0..n { idx.push(i) }
+    idx.sort_by { a, b =>
+        if keys_row[a] < keys_row[b] { .Less }
+        else if keys_row[a] > keys_row[b] { .Greater }
+        else if boxes[a].x0 < boxes[b].x0 { .Less }
+        else if boxes[a].x0 > boxes[b].x0 { .Greater }
+        else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    idx
+}
+
+priv fn best_cut_axis(boxes: [Box4], ids: [u64], y_axis: bool) -> (f32, i64, Vec<u64>) {
+    let m = ids.len()
+    let ord = Vec.with_capacity<u64>(m)
+    for k in 0..m { ord.push(k) }
+    ord.sort_by { a, b =>
+        let la = if y_axis { boxes[ids[a]].y0 } else { boxes[ids[a]].x0 }
+        let lb = if y_axis { boxes[ids[b]].y0 } else { boxes[ids[b]].x0 }
+        if la < lb { .Less } else if la > lb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let end = if y_axis { boxes[ids[ord[0]]].y1 } else { boxes[ids[ord[0]]].x1 }
+    let best_gap: f32 = 0.0f32
+    let best_k: i64 = -1
+    for k in 1..m {
+        let lo = if y_axis { boxes[ids[ord[k]]].y0 } else { boxes[ids[ord[k]]].x0 }
+        let hi = if y_axis { boxes[ids[ord[k]]].y1 } else { boxes[ids[ord[k]]].x1 }
+        let gap = lo - end
+        if gap > best_gap {
+            best_gap = gap
+            best_k = k.to_i64()
+        }
+        if hi > end { end = hi }
+    }
+    (best_gap, best_k, ord)
+}
+
+priv fn xycut_rec(boxes: [Box4], ids: [u64]) -> Vec<u64> {
+    if ids.len() <= 1 {
+        let r: Vec<u64> = []
+        for id in ids { r.push(id) }
+        return r
+    }
+    let (gy, ky, oy) = best_cut_axis(boxes, ids, true)
+    let (gx, kx, ox) = best_cut_axis(boxes, ids, false)
+    if ky < 0 && kx < 0 {
+        let sub = Vec.with_capacity<Box4>(ids.len())
+        for id in ids { sub.push(boxes[id]) }
+        let td = order_top_down(sub)
+        let out = Vec.with_capacity<u64>(ids.len())
+        for k in td { out.push(ids[k]) }
+        return out
+    }
+    let use_y = gy >= gx && ky >= 0
+    let k = if use_y { ky.to_u64() } else { kx.to_u64() }
+    let o = if use_y { oy } else { ox }
+    let left_ids = Vec.with_capacity<u64>(k)
+    for i in 0..k { left_ids.push(ids[o[i]]) }
+    let right_ids = Vec.with_capacity<u64>(ids.len() - k)
+    for i in k..ids.len() { right_ids.push(ids[o[i]]) }
+    let out = xycut_rec(boxes, left_ids)
+    for id in xycut_rec(boxes, right_ids) { out.push(id) }
+    out
+}
+
+pub fn order_xycut(boxes: [Box4]) -> Vec<u64> {
+    let ids = Vec.with_capacity<u64>(boxes.len())
+    for i in 0..boxes.len() { ids.push(i) }
+    xycut_rec(boxes, ids)
+}
+
+priv fn xycut_blocks_rec(boxes: [Box4], ids: [u64], min_gap_px: f32) -> Vec<Vec<u64>> {
+    if ids.len() > 1 {
+        let (gy, ky, oy) = best_cut_axis(boxes, ids, true)
+        let (gx, kx, ox) = best_cut_axis(boxes, ids, false)
+        let use_y = gy >= gx
+        let gap = if use_y { gy } else { gx }
+        let ki = if use_y { ky } else { kx }
+        let o = if use_y { oy } else { ox }
+        if ki >= 0 && gap >= min_gap_px {
+            let k = ki.to_u64()
+            let left_ids = Vec.with_capacity<u64>(k)
+            for i in 0..k { left_ids.push(ids[o[i]]) }
+            let right_ids = Vec.with_capacity<u64>(ids.len() - k)
+            for i in k..ids.len() { right_ids.push(ids[o[i]]) }
+            let out = xycut_blocks_rec(boxes, left_ids, min_gap_px)
+            for b in move xycut_blocks_rec(boxes, right_ids, min_gap_px) { out.push(move b) }
+            return out
+        }
+    }
+    let sub = Vec.with_capacity<Box4>(ids.len())
+    for id in ids { sub.push(boxes[id]) }
+    let ord = order_xycut(sub)
+    let blk = Vec.with_capacity<u64>(ids.len())
+    for k in ord { blk.push(ids[k]) }
+    [blk]
+}
+
+pub fn xycut_blocks(boxes: [Box4], min_gap: f32) -> Vec<Vec<u64>> {
+    if boxes.is_empty() { return [] }
+    let hs = Vec.with_capacity<f32>(boxes.len())
+    for b in boxes { hs.push(b.y1 - b.y0) }
+    let h = median_f32(hs)
+    let ids = Vec.with_capacity<u64>(boxes.len())
+    for i in 0..boxes.len() { ids.push(i) }
+    xycut_blocks_rec(boxes, ids, min_gap * h)
+}
+
+pub fn block_dominant_class(cls_logits: [f32], blk: [u64]) -> u64 {
+    let best_c: u64 = 0
+    let best_s: f64 = -1e300
+    for c in 0..N_BLOCK_CLASSES {
+        let s: f64 = 0.0
+        for i in blk { s += cls_logits[i * N_BLOCK_CLASSES + c].to_f64() }
+        if s > best_s { best_s = s; best_c = c }
+    }
+    best_c
+}
+
+pub fn decode_blocks_order(a: [f32], same: [f32], boxes: [Box4], cls_logits: [f32]) -> Vec<u64> {
+    let n = boxes.len()
+    if n <= 1 {
+        let r: Vec<u64> = []
+        for i in 0..n { r.push(i) }
+        return r
+    }
+    let blocks = cluster_avg_linkage(same, n)
+    let inner: Vec<Vec<u64>> = []
+    for b in blocks {
+        let sub = Vec.with_capacity<Box4>(b.len())
+        for id in b { sub.push(boxes[id]) }
+        let dom = block_dominant_class(cls_logits, b)
+        let loc = if is_grid_class(dom) { order_top_down(sub) } else { order_xycut(sub) }
+        let mapped = Vec.with_capacity<u64>(b.len())
+        for k in loc { mapped.push(b[k]) }
+        inner.push(move mapped)
+    }
+
+    let m = blocks.len()
+    let ab = Vec.filled(m * m, 0.0f32)
+    for p in 0..m {
+        for q in (p + 1)..m {
+            let sum: f64 = 0.0
+            for i in blocks[p] {
+                for j in blocks[q] {
+                    sum += a[i * n + j].to_f64()
+                }
+            }
+            let mean = (sum / (blocks[p].len() * blocks[q].len()).to_f64()).to_f32()
+            ab[p * m + q] = mean
+            ab[q * m + p] = -mean
+        }
+    }
+    let bo = decode_order(ab, m, 4u64)
+    let out = Vec.with_capacity<u64>(n)
+    for k in bo {
+        for id in inner[k] { out.push(id) }
+    }
+    out
+}
+
+pub fn split_blocks(order: [u64], same: [f32], n: u64) -> Vec<Vec<u64>> {
+    let blocks: Vec<Vec<u64>> = []
+    for i in order {
+        if blocks.len() > 0 {
+            let last_b = blocks[blocks.len() - 1]
+            let prev = last_b[last_b.len() - 1]
+            if same[prev * n + i] > 0.0f32 {
+                blocks[blocks.len() - 1].push(i)
+                continue
+            }
+        }
+        blocks.push([i])
+    }
+    blocks
+}

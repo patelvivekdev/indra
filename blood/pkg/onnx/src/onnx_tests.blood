@@ -1,0 +1,7 @@
+namespace indra_onnx
+
+test "empty tensor has no values" {
+    let t = Tensor.empty()
+    assert t.f.len() == 0
+    assert t.i.len() == 0
+}

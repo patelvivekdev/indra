@@ -1,0 +1,3459 @@
+namespace indra_onnx
+
+// Pure-Blood f32 ONNX operator implementations for all ops used by indra-tiny.
+
+pub struct OpNode {
+    pub op: str
+    pub inputs: Vec<i64>   // slot index, -1 for omitted optional input
+    pub outputs: Vec<u64>  // slot indices
+    pub act: Act = .None   // fused activation (Conv + Relu / HardSwish)
+    pub attr_i: Map<str, i64>
+    pub attr_f: Map<str, f32>
+    pub attr_s: Map<str, str>
+    pub attr_ints: Map<str, Vec<i64>>
+    pub attr_tensor: Option<Tensor> = .None
+}
+
+priv fn get_i(n: OpNode, key: str, def: i64) -> i64 {
+    if n.attr_i.get_view(key) is .Some(v) { v } else { def }
+}
+
+priv fn get_f(n: OpNode, key: str, def: f32) -> f32 {
+    if n.attr_f.get_view(key) is .Some(v) { v } else { def }
+}
+
+priv fn get_s(n: OpNode, key: str, def: str) -> str {
+    if n.attr_s.get_view(key) is .Some(v) { v.to_owned() } else { def }
+}
+
+priv fn get_ints(n: OpNode, key: str) -> Vec<i64> {
+    if n.attr_ints.get_view(key) is .Some(v) { v.to_owned() } else { [] }
+}
+
+priv fn get_in(consts: [Tensor], slots: [Tensor], idx: i64) -> view Tensor fails { Error } {
+    if idx == -1 { fail err("missing required tensor input") }
+    if idx <= -2 { return consts[(-idx - 2).to_u64()] }
+    slots[idx.to_u64()]
+}
+
+// Borrow a tensor without cloning. Callers must pass a real input index.
+priv fn tensor_ref(consts: [Tensor], slots: [Tensor], idx: i64) -> view Tensor {
+    if idx <= -2 { return consts[(-idx - 2).to_u64()] }
+    slots[idx.to_u64()]
+}
+
+priv fn slot_listed(free: [u64], idx: u64) -> bool {
+    for s in free {
+        if s == idx { return true }
+    }
+    false
+}
+
+// Steal a last-use dynamic tensor; otherwise clone. Constants always clone.
+priv fn take_in(consts: [Tensor], mut slots: [Tensor], idx: i64, free: [u64]) -> Tensor fails { Error } {
+    if idx == -1 { fail err("missing required tensor input") }
+    if idx <= -2 {
+        return consts[(-idx - 2).to_u64()].clone_tensor()
+    }
+    let s = idx.to_u64()
+    if slot_listed(free, s) {
+        return std.mem.replace(mut slots[s], Tensor.empty())
+    }
+    slots[s].clone_tensor()
+}
+
+@overflow(wrap)
+priv fn copy_f32(src: [f32], so: u64, mut dst: [f32], doff: u64, n: u64) {
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(src, so + i), mut dst, doff + i)
+        i += 8
+    }
+    while i < n {
+        dst[doff + i] = src[so + i]
+        i += 1
+    }
+}
+
+priv fn has_in(n: OpNode, pos: u64) -> bool {
+    pos < n.inputs.len() && n.inputs[pos] != -1
+}
+
+// Reuse a freed f32 buffer of the same length. Callers must overwrite every element.
+priv fn take_f32(mut spare: Vec<Vec<f32>>, n: u64) -> Vec<f32> {
+    let i = spare.len()
+    while i > 0 {
+        i -= 1
+        if spare[i].len() == n {
+            let last = spare.len() - 1
+            if i != last { spare.swap(i, last) }
+            return spare.pop() ?? Vec.filled(n, 0.0f32)
+        }
+    }
+    Vec.filled(n, 0.0f32)
+}
+
+// In-place y[b, c, t] *= mask[b, t] for the recognizer validity mask.
+@overflow(wrap)
+priv fn mul_time_mask(move yin: Tensor, mask: view Tensor, threads: u64) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let y = move yin
+    let yd = y.dims.clone()
+    let md = mask.dims.clone()
+    let y_rank = yd.len()
+    let m_rank = md.len()
+    let y_b = if y_rank > 0 { yd[0] } else { 0u64 }
+    let y_c = if y_rank > 1 { yd[1] } else { 0u64 }
+    let y_t = if y_rank > 2 { yd[2] } else { 0u64 }
+    let m_b = if m_rank > 0 { md[0] } else { 0u64 }
+    let m_c = if m_rank > 1 { md[1] } else { 0u64 }
+    let m_t = if m_rank > 2 { md[2] } else { 0u64 }
+    if y_rank != 3 || m_rank != 3 || m_b != y_b || m_c != 1 || m_t != y_t {
+        fail err("fused mask shape mismatch")
+    }
+    let batch = y_b
+    let ch = y_c
+    let len = y_t
+    let rows = batch * ch
+    if threads > 1 && rows >= 4 && y.f.len() >= 65536 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let rp = std.num.max(1u64, (rows + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut y.f, rp * len) { idx, mut part =>
+            let r0 = idx * rp
+            let cnt = part.len() / len
+            for dr in 0..cnt {
+                let row = r0 + dr
+                let b = row / ch
+                let mb = b * len
+                let yb = dr * len
+                let j: u64 = 0
+                while j + 8 <= len {
+                    let yv = std.simd.f32x8.load_slice(part, yb + j)
+                    let mv = std.simd.f32x8.load_slice(mask.f, mb + j)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.mul(yv, mv), mut part, yb + j)
+                    j += 8
+                }
+                while j < len {
+                    part[yb + j] = part[yb + j] * mask.f[mb + j]
+                    j += 1
+                }
+            }
+        }
+    } else {
+        for row in 0..rows {
+            let b = row / ch
+            let mb = b * len
+            let yb = row * len
+            let j: u64 = 0
+            while j + 8 <= len {
+                let yv = std.simd.f32x8.load_slice(y.f, yb + j)
+                let mv = std.simd.f32x8.load_slice(mask.f, mb + j)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(yv, mv), mut y.f, yb + j)
+                j += 8
+            }
+            while j < len {
+                y.f[yb + j] = y.f[yb + j] * mask.f[mb + j]
+                j += 1
+            }
+        }
+    }
+    y
+}
+
+priv fn maybe_mask(move y: Tensor, n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let slot = get_i(n, "mask_slot", -1)
+    if slot < 0 { return y }
+    let mask = get_in(consts, slots, slot)?
+    mul_time_mask(move y, mask, threads)?
+}
+
+// Fast index helper for broadcasting N-D tensors
+@overflow(wrap)
+priv fn bcast_idx(flat: u64, out_dims: [u64], out_st: [u64], src_st: [u64]) -> u64 {
+    let idx: u64 = 0
+    let rem = flat
+    for d in 0..out_dims.len() {
+        let s = out_st[d]
+        let c = rem / s
+        rem = rem - c * s
+        idx += c * src_st[d]
+    }
+    idx
+}
+
+@overflow(wrap)
+priv fn bin_same_chunk(af: [f32], bf: [f32], start: u64, mut of: [f32], op: u8) {
+    let n = of.len()
+    let i: u64 = 0
+    if op == 0u8 {
+        while i + 16 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(af, start + i + 8), std.simd.f32x8.load_slice(bf, start + i + 8)), mut of, i + 8)
+            i += 16
+        }
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+        while i < n { of[i] = af[start + i] + bf[start + i]; i += 1 }
+    } else if op == 1u8 {
+        while i + 16 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(af, start + i + 8), std.simd.f32x8.load_slice(bf, start + i + 8)), mut of, i + 8)
+            i += 16
+        }
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+        while i < n { of[i] = af[start + i] - bf[start + i]; i += 1 }
+    } else if op == 2u8 {
+        while i + 16 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(af, start + i + 8), std.simd.f32x8.load_slice(bf, start + i + 8)), mut of, i + 8)
+            i += 16
+        }
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+        while i < n { of[i] = af[start + i] * bf[start + i]; i += 1 }
+    } else if op == 3u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+        while i < n { of[i] = af[start + i] / bf[start + i]; i += 1 }
+    } else if op == 4u8 {
+        for k in 0..n { of[k] = std.f32.pow(af[start + k], bf[start + k]) }
+    } else if op == 5u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+        while i < n { of[i] = std.f32.min(af[start + i], bf[start + i]); i += 1 }
+    } else {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+        while i < n { of[i] = std.f32.max(af[start + i], bf[start + i]); i += 1 }
+    }
+}
+
+@overflow(wrap)
+priv fn bin_scalar_b_chunk(af: [f32], bv: f32, start: u64, mut of: [f32], op: u8) {
+    let n = of.len()
+    let vb = std.simd.f32x8.splat(bv)
+    let i: u64 = 0
+    if op == 0u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(af, start + i), vb), mut of, i); i += 8 }
+        while i < n { of[i] = af[start + i] + bv; i += 1 }
+    } else if op == 1u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(af, start + i), vb), mut of, i); i += 8 }
+        while i < n { of[i] = af[start + i] - bv; i += 1 }
+    } else if op == 2u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(af, start + i), vb), mut of, i); i += 8 }
+        while i < n { of[i] = af[start + i] * bv; i += 1 }
+    } else if op == 3u8 {
+        let inv = 1.0f32 / bv
+        let vinv = std.simd.f32x8.splat(inv)
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(af, start + i), vinv), mut of, i); i += 8 }
+        while i < n { of[i] = af[start + i] / bv; i += 1 }
+    } else if op == 4u8 {
+        if bv == 2.0f32 {
+            while i + 8 <= n {
+                let v = std.simd.f32x8.load_slice(af, start + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, v), mut of, i)
+                i += 8
+            }
+            while i < n { of[i] = af[start + i] * af[start + i]; i += 1 }
+        } else {
+            for k in 0..n { of[k] = std.f32.pow(af[start + k], bv) }
+        }
+    } else if op == 5u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.load_slice(af, start + i), vb), mut of, i); i += 8 }
+        while i < n { of[i] = std.f32.min(af[start + i], bv); i += 1 }
+    } else {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(af, start + i), vb), mut of, i); i += 8 }
+        while i < n { of[i] = std.f32.max(af[start + i], bv); i += 1 }
+    }
+}
+
+@overflow(wrap)
+priv fn bin_scalar_a_chunk(av: f32, bf: [f32], start: u64, mut of: [f32], op: u8) {
+    let n = of.len()
+    let va = std.simd.f32x8.splat(av)
+    let i: u64 = 0
+    if op == 0u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.add(va, std.simd.f32x8.load_slice(bf, start + i)), mut of, i); i += 8 }
+        while i < n { of[i] = av + bf[start + i]; i += 1 }
+    } else if op == 1u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, std.simd.f32x8.load_slice(bf, start + i)), mut of, i); i += 8 }
+        while i < n { of[i] = av - bf[start + i]; i += 1 }
+    } else if op == 2u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, std.simd.f32x8.load_slice(bf, start + i)), mut of, i); i += 8 }
+        while i < n { of[i] = av * bf[start + i]; i += 1 }
+    } else if op == 3u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.div(va, std.simd.f32x8.load_slice(bf, start + i)), mut of, i); i += 8 }
+        while i < n { of[i] = av / bf[start + i]; i += 1 }
+    } else if op == 5u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.min(va, std.simd.f32x8.load_slice(bf, start + i)), mut of, i); i += 8 }
+        while i < n { of[i] = std.f32.min(av, bf[start + i]); i += 1 }
+    } else if op == 6u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.max(va, std.simd.f32x8.load_slice(bf, start + i)), mut of, i); i += 8 }
+        while i < n { of[i] = std.f32.max(av, bf[start + i]); i += 1 }
+    } else {
+        for k in 0..n { of[k] = std.f32.pow(av, bf[start + k]) }
+    }
+}
+
+priv fn bin_chunk_len(n: u64, threads: u64) -> u64 needs { std.tasks.Tasks } {
+    let wk = std.num.min(threads, std.tasks.Tasks.width())
+    (((n + wk - 1) / wk + 7) / 8) * 8
+}
+
+@overflow(wrap)
+priv fn bcast_row_bases(row: u64, out_dims: [u64], sa: [u64], sb: [u64]) -> (u64, u64) {
+    let r = out_dims.len()
+    let ba: u64 = 0
+    let bb: u64 = 0
+    if r < 2 { return (0, 0) }
+    let tmp = row
+    let d = r - 2
+    while true {
+        let c = tmp % out_dims[d]
+        tmp = tmp / out_dims[d]
+        ba += c * sa[d]
+        bb += c * sb[d]
+        if d == 0 { break }
+        d -= 1
+    }
+    (ba, bb)
+}
+
+@overflow(wrap)
+priv fn bin_bcast_row(
+    af: [f32],
+    bf: [f32],
+    base_a: u64,
+    base_b: u64,
+    last: u64,
+    sal: u64,
+    sbl: u64,
+    mut of: [f32],
+    base_out: u64,
+    op: u8
+) {
+    if sal == 1 && sbl == 1 {
+        let j: u64 = 0
+        if op == 0u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(af, base_a + j), std.simd.f32x8.load_slice(bf, base_b + j)), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = af[base_a + j] + bf[base_b + j]; j += 1 }
+        } else if op == 1u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(af, base_a + j), std.simd.f32x8.load_slice(bf, base_b + j)), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = af[base_a + j] - bf[base_b + j]; j += 1 }
+        } else if op == 2u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(af, base_a + j), std.simd.f32x8.load_slice(bf, base_b + j)), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = af[base_a + j] * bf[base_b + j]; j += 1 }
+        } else if op == 3u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(af, base_a + j), std.simd.f32x8.load_slice(bf, base_b + j)), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = af[base_a + j] / bf[base_b + j]; j += 1 }
+        } else {
+            for jj in 0..last {
+                let av = af[base_a + jj]
+                let bv = bf[base_b + jj]
+                of[base_out + jj] = if op == 4u8 { std.f32.pow(av, bv) } else if op == 5u8 { std.f32.min(av, bv) } else { std.f32.max(av, bv) }
+            }
+        }
+    } else if sal == 1 && sbl == 0 {
+        let bv = bf[base_b]
+        let vb = std.simd.f32x8.splat(bv)
+        let j: u64 = 0
+        if op == 0u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(af, base_a + j), vb), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = af[base_a + j] + bv; j += 1 }
+        } else if op == 1u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(af, base_a + j), vb), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = af[base_a + j] - bv; j += 1 }
+        } else if op == 2u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(af, base_a + j), vb), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = af[base_a + j] * bv; j += 1 }
+        } else if op == 3u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(af, base_a + j), vb), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = af[base_a + j] / bv; j += 1 }
+        } else {
+            for jj in 0..last {
+                let av = af[base_a + jj]
+                of[base_out + jj] = if op == 4u8 { std.f32.pow(av, bv) } else if op == 5u8 { std.f32.min(av, bv) } else { std.f32.max(av, bv) }
+            }
+        }
+    } else if sal == 0 && sbl == 1 {
+        let av = af[base_a]
+        let va = std.simd.f32x8.splat(av)
+        let j: u64 = 0
+        if op == 0u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.add(va, std.simd.f32x8.load_slice(bf, base_b + j)), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = av + bf[base_b + j]; j += 1 }
+        } else if op == 1u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, std.simd.f32x8.load_slice(bf, base_b + j)), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = av - bf[base_b + j]; j += 1 }
+        } else if op == 2u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, std.simd.f32x8.load_slice(bf, base_b + j)), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = av * bf[base_b + j]; j += 1 }
+        } else if op == 3u8 {
+            while j + 8 <= last { std.simd.f32x8.store_slice(std.simd.f32x8.div(va, std.simd.f32x8.load_slice(bf, base_b + j)), mut of, base_out + j); j += 8 }
+            while j < last { of[base_out + j] = av / bf[base_b + j]; j += 1 }
+        } else {
+            for jj in 0..last {
+                let bv = bf[base_b + jj]
+                of[base_out + jj] = if op == 4u8 { std.f32.pow(av, bv) } else if op == 5u8 { std.f32.min(av, bv) } else { std.f32.max(av, bv) }
+            }
+        }
+    } else {
+        for j in 0..last {
+            let av = af[base_a + j * sal]
+            let bv = bf[base_b + j * sbl]
+            of[base_out + j] = match op {
+                0u8 => av + bv
+                1u8 => av - bv
+                2u8 => av * bv
+                3u8 => av / bv
+                4u8 => std.f32.pow(av, bv)
+                5u8 => std.f32.min(av, bv)
+                _ => std.f32.max(av, bv)
+            }
+        }
+    }
+}
+
+// Elementwise binary op for f32 with SIMD fast paths for equal-shape and scalar-rhs
+@overflow(wrap)
+priv fn bin_f32(a: view Tensor, b: view Tensor, op: u8, threads: u64, mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let out_dims = broadcast_shape(a.dims, b.dims)?
+    let n = numel(out_dims)
+    let out = take_f32(mut spare, n)
+    if n == 0 { return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] } }
+
+    // Fast path 1: identical flat length (same shape)
+    if a.f.len() == n && b.f.len() == n {
+        if threads > 1 && n >= 65536 {
+            let cp = bin_chunk_len(n, threads)
+            std.tasks.par_for_chunks_mut(mut out, cp) { idx, mut part =>
+                bin_same_chunk(a.f, b.f, idx * cp, mut part, op)
+            }
+        } else {
+            bin_same_chunk(a.f, b.f, 0, mut out, op)
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+
+    // Fast path 2: scalar b
+    if a.f.len() == n && b.f.len() == 1 {
+        let bv = b.f[0]
+        if threads > 1 && n >= 65536 {
+            let cp = bin_chunk_len(n, threads)
+            std.tasks.par_for_chunks_mut(mut out, cp) { idx, mut part =>
+                bin_scalar_b_chunk(a.f, bv, idx * cp, mut part, op)
+            }
+        } else {
+            bin_scalar_b_chunk(a.f, bv, 0, mut out, op)
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+
+    // Fast path 2b: scalar a
+    if b.f.len() == n && a.f.len() == 1 {
+        let av = a.f[0]
+        if threads > 1 && n >= 65536 {
+            let cp = bin_chunk_len(n, threads)
+            std.tasks.par_for_chunks_mut(mut out, cp) { idx, mut part =>
+                bin_scalar_a_chunk(av, b.f, idx * cp, mut part, op)
+            }
+        } else {
+            bin_scalar_a_chunk(av, b.f, 0, mut out, op)
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+
+    // Fast path 3: broadcast along last dim
+    let r = out_dims.len()
+    let last = out_dims[r - 1]
+    let sa = broadcast_strides(a.dims, out_dims)
+    let sb = broadcast_strides(b.dims, out_dims)
+    let outer = if last == 0 { 0u64 } else { n / last }
+    let sal = sa[r - 1]
+    let sbl = sb[r - 1]
+
+    if threads > 1 && outer >= 4 && n >= 65536 && last > 0 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let rp = std.num.max(1u64, (outer + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut out, rp * last) { idx, mut part =>
+            let r0 = idx * rp
+            let cnt = part.len() / last
+            for dr in 0..cnt {
+                let (base_a, base_b) = bcast_row_bases(r0 + dr, out_dims, sa, sb)
+                bin_bcast_row(a.f, b.f, base_a, base_b, last, sal, sbl, mut part, dr * last, op)
+            }
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+
+    let af = a.f.view_of()
+    let bf = b.f.view_of()
+    let of = out.items.slice_mut(0, n)
+    let coords = Vec.filled(r, 0u64)
+    let base_a: u64 = 0
+    let base_b: u64 = 0
+
+    for row in 0..outer {
+        bin_bcast_row(af, bf, base_a, base_b, last, sal, sbl, mut of, row * last, op)
+        if r >= 2 {
+            let d = r - 2
+            while true {
+                coords[d] += 1
+                base_a += sa[d]
+                base_b += sb[d]
+                if coords[d] < out_dims[d] { break }
+                base_a -= coords[d] * sa[d]
+                base_b -= coords[d] * sb[d]
+                coords[d] = 0
+                if d == 0 { break }
+                d -= 1
+            }
+        }
+    }
+    Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+}
+
+priv fn dims_same(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bin_apply(av: f32, bv: f32, op: u8) -> f32 {
+    match op {
+        0u8 => av + bv
+        1u8 => av - bv
+        2u8 => av * bv
+        3u8 => av / bv
+        4u8 => std.f32.pow(av, bv)
+        5u8 => std.f32.min(av, bv)
+        _ => std.f32.max(av, bv)
+    }
+}
+
+// of[i] = op(of[i], bf[start + i]). The destination already holds the left operand.
+@overflow(wrap)
+priv fn bin_same_lhs_chunk(bf: [f32], start: u64, mut of: [f32], op: u8) {
+    let n = of.len()
+    let i: u64 = 0
+    if op == 0u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(of, i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+    } else if op == 1u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(of, i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+    } else if op == 2u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(of, i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+    } else if op == 3u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(of, i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+    } else if op == 5u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.load_slice(of, i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+    } else if op == 6u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(of, i), std.simd.f32x8.load_slice(bf, start + i)), mut of, i)
+            i += 8
+        }
+    }
+    while i < n {
+        of[i] = bin_apply(of[i], bf[start + i], op)
+        i += 1
+    }
+}
+
+// of[i] = op(af[start + i], of[i]). The destination already holds the right operand.
+@overflow(wrap)
+priv fn bin_same_rhs_chunk(af: [f32], start: u64, mut of: [f32], op: u8) {
+    let n = of.len()
+    let i: u64 = 0
+    if op == 0u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(of, i)), mut of, i)
+            i += 8
+        }
+    } else if op == 1u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(of, i)), mut of, i)
+            i += 8
+        }
+    } else if op == 2u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(of, i)), mut of, i)
+            i += 8
+        }
+    } else if op == 3u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(of, i)), mut of, i)
+            i += 8
+        }
+    } else if op == 5u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(of, i)), mut of, i)
+            i += 8
+        }
+    } else if op == 6u8 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(af, start + i), std.simd.f32x8.load_slice(of, i)), mut of, i)
+            i += 8
+        }
+    }
+    while i < n {
+        of[i] = bin_apply(af[start + i], of[i], op)
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn bin_scalar_lhs_chunk(bv: f32, mut of: [f32], op: u8) {
+    let n = of.len()
+    let vb = std.simd.f32x8.splat(bv)
+    let i: u64 = 0
+    if op == 0u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(of, i), vb), mut of, i); i += 8 }
+    } else if op == 1u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(of, i), vb), mut of, i); i += 8 }
+    } else if op == 2u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(of, i), vb), mut of, i); i += 8 }
+    } else if op == 3u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(of, i), vb), mut of, i); i += 8 }
+    } else if op == 5u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.min(std.simd.f32x8.load_slice(of, i), vb), mut of, i); i += 8 }
+    } else if op == 6u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.max(std.simd.f32x8.load_slice(of, i), vb), mut of, i); i += 8 }
+    }
+    while i < n {
+        of[i] = bin_apply(of[i], bv, op)
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn bin_scalar_rhs_chunk(av: f32, mut of: [f32], op: u8) {
+    let n = of.len()
+    let va = std.simd.f32x8.splat(av)
+    let i: u64 = 0
+    if op == 0u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.add(va, std.simd.f32x8.load_slice(of, i)), mut of, i); i += 8 }
+    } else if op == 1u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.sub(va, std.simd.f32x8.load_slice(of, i)), mut of, i); i += 8 }
+    } else if op == 2u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.mul(va, std.simd.f32x8.load_slice(of, i)), mut of, i); i += 8 }
+    } else if op == 3u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.div(va, std.simd.f32x8.load_slice(of, i)), mut of, i); i += 8 }
+    } else if op == 5u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.min(va, std.simd.f32x8.load_slice(of, i)), mut of, i); i += 8 }
+    } else if op == 6u8 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.max(va, std.simd.f32x8.load_slice(of, i)), mut of, i); i += 8 }
+    }
+    while i < n {
+        of[i] = bin_apply(av, of[i], op)
+        i += 1
+    }
+}
+
+// Broadcast `other` onto `dst`, which already holds the full-shaped operand.
+@overflow(wrap)
+priv fn bin_bcast_onto(other: [f32], other_dims: [u64], dst_is_lhs: bool, op: u8, threads: u64, mut dst: Tensor) needs { std.tasks.Tasks } fails { Error } {
+    let out_dims = dst.dims.clone()
+    let n = dst.f.len()
+    if n == 0 { return }
+    let r = out_dims.len()
+    if r == 0 { fail err("in-place binary expects a ranked tensor") }
+    let last = out_dims[r - 1]
+    let sd = strides_of(out_dims)
+    let so = broadcast_strides(other_dims, out_dims)
+    let outer = if last == 0 { 0u64 } else { n / last }
+    let sol = so[r - 1]
+
+    if threads > 1 && outer >= 4 && n >= 65536 && last > 0 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let rp = std.num.max(1u64, (outer + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut dst.f, rp * last) { idx, mut part =>
+            let r0 = idx * rp
+            let cnt = part.len() / last
+            for dr in 0..cnt {
+                let (_, base_o) = bcast_row_bases(r0 + dr, out_dims, sd, so)
+                bin_bcast_onto_row(other, base_o, last, sol, dst_is_lhs, op, mut part, dr * last)
+            }
+        }
+        return
+    }
+    let of = dst.f.items.slice_mut(0, n)
+    for row in 0..outer {
+        let (_, base_o) = bcast_row_bases(row, out_dims, sd, so)
+        bin_bcast_onto_row(other, base_o, last, sol, dst_is_lhs, op, mut of, row * last)
+    }
+}
+
+@overflow(wrap)
+priv fn bin_bcast_onto_row(other: [f32], base_o: u64, last: u64, sol: u64, dst_is_lhs: bool, op: u8, mut of: [f32], base_out: u64) {
+    if sol == 1 {
+        if dst_is_lhs { bin_same_lhs_chunk(other, base_o, mut of[base_out..base_out + last], op) }
+        else { bin_same_rhs_chunk(other, base_o, mut of[base_out..base_out + last], op) }
+        return
+    }
+    if sol == 0 {
+        let ov = other[base_o]
+        if dst_is_lhs { bin_scalar_lhs_chunk(ov, mut of[base_out..base_out + last], op) }
+        else { bin_scalar_rhs_chunk(ov, mut of[base_out..base_out + last], op) }
+        return
+    }
+    for j in 0..last {
+        let ov = other[base_o + j * sol]
+        let dv = of[base_out + j]
+        of[base_out + j] = if dst_is_lhs { bin_apply(dv, ov, op) } else { bin_apply(ov, dv, op) }
+    }
+}
+
+priv fn bin_same_run(other: [f32], dst_is_lhs: bool, op: u8, threads: u64, mut dst: Tensor) needs { std.tasks.Tasks } {
+    let n = dst.f.len()
+    if threads > 1 && n >= 65536 {
+        let cp = bin_chunk_len(n, threads)
+        std.tasks.par_for_chunks_mut(mut dst.f, cp) { idx, mut part =>
+            if dst_is_lhs { bin_same_lhs_chunk(other, idx * cp, mut part, op) }
+            else { bin_same_rhs_chunk(other, idx * cp, mut part, op) }
+        }
+    } else if dst_is_lhs {
+        bin_same_lhs_chunk(other, 0, mut dst.f, op)
+    } else {
+        bin_same_rhs_chunk(other, 0, mut dst.f, op)
+    }
+}
+
+priv fn bin_scalar_run(v: f32, dst_is_lhs: bool, op: u8, threads: u64, mut dst: Tensor) needs { std.tasks.Tasks } {
+    let n = dst.f.len()
+    if threads > 1 && n >= 65536 {
+        let cp = bin_chunk_len(n, threads)
+        std.tasks.par_for_chunks_mut(mut dst.f, cp) { _, mut part =>
+            if dst_is_lhs { bin_scalar_lhs_chunk(v, mut part, op) }
+            else { bin_scalar_rhs_chunk(v, mut part, op) }
+        }
+    } else if dst_is_lhs {
+        bin_scalar_lhs_chunk(v, mut dst.f, op)
+    } else {
+        bin_scalar_rhs_chunk(v, mut dst.f, op)
+    }
+}
+
+priv fn bin_f32_node(n: OpNode, consts: [Tensor], mut slots: [Tensor], free: [u64], op: u8, threads: u64, mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let ia = n.inputs[0]
+    let ib = n.inputs[1]
+    let a_dims = get_in(consts, slots, ia)?.dims.clone()
+    let b_dims = get_in(consts, slots, ib)?.dims.clone()
+    let a_f32 = get_in(consts, slots, ia)?.dtype is .Float32
+    if !a_f32 {
+        if op == 4u8 { fail err("Pow expects float tensors") }
+        let a = get_in(consts, slots, ia)?
+        let b = get_in(consts, slots, ib)?
+        return bin_i64(a, b, op)?
+    }
+    let out_dims = broadcast_shape(a_dims, b_dims)?
+    let steal_a = ia >= 0 && ia != ib && slot_listed(free, ia.to_u64()) && dims_same(a_dims, out_dims)
+    let steal_b = !steal_a && ib >= 0 && ia != ib && slot_listed(free, ib.to_u64()) && dims_same(b_dims, out_dims)
+    if steal_a {
+        let dst = take_in(consts, mut slots, ia, free)?
+        let b = get_in(consts, slots, ib)?
+        if b.f.len() == dst.f.len() && dims_same(b.dims, dst.dims) {
+            bin_same_run(b.f, true, op, threads, mut dst)
+        } else if b.f.len() == 1 {
+            bin_scalar_run(b.f[0], true, op, threads, mut dst)
+        } else {
+            bin_bcast_onto(b.f, b.dims, true, op, threads, mut dst)?
+        }
+        return dst
+    }
+    if steal_b {
+        let dst = take_in(consts, mut slots, ib, free)?
+        let a = get_in(consts, slots, ia)?
+        if a.f.len() == dst.f.len() && dims_same(a.dims, dst.dims) {
+            bin_same_run(a.f, false, op, threads, mut dst)
+        } else if a.f.len() == 1 {
+            bin_scalar_run(a.f[0], false, op, threads, mut dst)
+        } else {
+            bin_bcast_onto(a.f, a.dims, false, op, threads, mut dst)?
+        }
+        return dst
+    }
+    let a = get_in(consts, slots, ia)?
+    let b = get_in(consts, slots, ib)?
+    bin_f32(a, b, op, threads, mut spare)?
+}
+
+@overflow(wrap)
+priv fn bin_i64(a: view Tensor, b: view Tensor, op: u8) -> Tensor fails { Error } {
+    let out_dims = broadcast_shape(a.dims, b.dims)?
+    let n = numel(out_dims)
+    let out = Vec.filled(n, 0i64)
+    if n == 0 { return Tensor { dtype: a.dtype, dims: out_dims, f: [], i: out } }
+    let out_st = strides_of(out_dims)
+    let sa = broadcast_strides(a.dims, out_dims)
+    let sb = broadcast_strides(b.dims, out_dims)
+    for k in 0..n {
+        let av = a.i[bcast_idx(k, out_dims, out_st, sa)]
+        let bv = b.i[bcast_idx(k, out_dims, out_st, sb)]
+        out[k] = match op {
+            0u8 => av + bv
+            1u8 => av - bv
+            2u8 => av * bv
+            3u8 => if bv != 0 { av / bv } else { 0 }
+            4u8 => {
+                // Python/ONNX floor mod (fmod=0)
+                if bv == 0 { 0 } else {
+                    let r = av % bv
+                    if r != 0 && ((r < 0) != (bv < 0)) { r + bv } else { r }
+                }
+            }
+            5u8 => std.num.min(av, bv)
+            6u8 => std.num.max(av, bv)
+            7u8 => if av != 0 && bv != 0 { 1 } else { 0 }
+            _ => if (av != 0) != (bv != 0) { 1 } else { 0 }
+        }
+    }
+    let dt: DType = if op >= 7u8 { .Bool } else { .Int64 }
+    Tensor { dtype: dt, dims: out_dims, f: [], i: out }
+}
+
+priv fn cmp_op(a: view Tensor, b: view Tensor, is_less: bool) -> Tensor fails { Error } {
+    let out_dims = broadcast_shape(a.dims, b.dims)?
+    let n = numel(out_dims)
+    let out = Vec.filled(n, 0i64)
+    if n == 0 { return Tensor { dtype: .Bool, dims: out_dims, f: [], i: out } }
+    let out_st = strides_of(out_dims)
+    let sa = broadcast_strides(a.dims, out_dims)
+    let sb = broadcast_strides(b.dims, out_dims)
+    if a.dtype is .Float32 {
+        for k in 0..n {
+            let av = a.f[bcast_idx(k, out_dims, out_st, sa)]
+            let bv = b.f[bcast_idx(k, out_dims, out_st, sb)]
+            let ok = if is_less { av < bv } else { av == bv }
+            out[k] = if ok { 1 } else { 0 }
+        }
+    } else {
+        for k in 0..n {
+            let av = a.i[bcast_idx(k, out_dims, out_st, sa)]
+            let bv = b.i[bcast_idx(k, out_dims, out_st, sb)]
+            let ok = if is_less { av < bv } else { av == bv }
+            out[k] = if ok { 1 } else { 0 }
+        }
+    }
+    Tensor { dtype: .Bool, dims: out_dims, f: [], i: out }
+}
+
+priv fn op_dequantize(n: OpNode, consts: [Tensor], slots: [Tensor]) -> Tensor fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let sc = get_in(consts, slots, n.inputs[1])?
+    let has_zp = has_in(n, 2)
+    let axis_raw = get_i(n, "axis", 1)
+    let block_size = get_i(n, "block_size", 0).to_u64()
+    let total = x.len()
+    let out = Vec.filled(total, 0.0f32)
+
+    if sc.f.len() == 1 {
+        let s = sc.f[0]
+        let zp = if has_zp {
+            let z = get_in(consts, slots, n.inputs[2])?
+            if z.dtype is .Float32 { z.f[0] } else { z.i[0].to_f32() }
+        } else { 0.0f32 }
+        if x.dtype is .Float32 {
+            for k in 0..total { out[k] = (x.f[k] - zp) * s }
+        } else {
+            for k in 0..total { out[k] = (x.i[k].to_f32() - zp) * s }
+        }
+        if sc.was_f16 {
+            for k in 0..total { out[k] = out[k].to_f16().to_f32() }
+        }
+        return Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [], was_f16: sc.was_f16 }
+    }
+
+    let ax = norm_axis(axis_raw, x.dims.len())?
+    let x_st = strides_of(x.dims)
+    if block_size == 0 && sc.dims.len() == 1 {
+        let dim_ax = x.dims[ax]
+        let stride_ax = x_st[ax]
+        let zp_has = has_zp
+        for k in 0..total {
+            let c = (k / stride_ax) % dim_ax
+            let xv = if x.dtype is .Float32 { x.f[k] } else { x.i[k].to_f32() }
+            let zp = if zp_has {
+                let z = get_in(consts, slots, n.inputs[2])?
+                if z.dtype is .Float32 { z.f[c] } else { z.i[c].to_f32() }
+            } else { 0.0f32 }
+            let val = (xv - zp) * sc.f[c]
+            out[k] = if sc.was_f16 { val.to_f16().to_f32() } else { val }
+        }
+        return Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [], was_f16: sc.was_f16 }
+    }
+
+    // Blocked quantization (block_size > 0, e.g. 16): sc has same rank as x
+    let sc_st = strides_of(sc.dims)
+    let rank = x.dims.len()
+    for k in 0..total {
+        let rem = k
+        let si: u64 = 0
+        for d in 0..rank {
+            let c = rem / x_st[d]
+            rem = rem - c * x_st[d]
+            let sc_c = if d == ax && block_size > 0 { c / block_size } else { c }
+            si += sc_c * sc_st[d]
+        }
+        let xv = if x.dtype is .Float32 { x.f[k] } else { x.i[k].to_f32() }
+        let zp = if has_zp {
+            let z = get_in(consts, slots, n.inputs[2])?
+            if z.dtype is .Float32 { z.f[si] } else { z.i[si].to_f32() }
+        } else { 0.0f32 }
+        let val = (xv - zp) * sc.f[si]
+        out[k] = if sc.was_f16 { val.to_f16().to_f32() } else { val }
+    }
+    Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [], was_f16: sc.was_f16 }
+}
+
+priv fn op_cast(n: OpNode, consts: [Tensor], slots: [Tensor]) -> Tensor fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let to = get_i(n, "to", PROTO_FLOAT)
+    let total = x.len()
+    if to == PROTO_FLOAT || to == PROTO_DOUBLE {
+        if x.dtype is .Float32 {
+            return Tensor { dtype: .Float32, dims: x.dims.clone(), f: x.f.clone(), i: [], was_f16: false }
+        }
+        let out = Vec.with_capacity<f32>(total)
+        for v in x.i { out.push(v.to_f32()) }
+        return Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [], was_f16: false }
+    }
+    if to == PROTO_FLOAT16 {
+        let out = Vec.with_capacity<f32>(total)
+        if x.dtype is .Float32 {
+            for v in x.f { out.push(v.to_f16().to_f32()) }
+        } else {
+            for v in x.i { out.push(v.to_f32().to_f16().to_f32()) }
+        }
+        return Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [], was_f16: true }
+    }
+    if to == PROTO_BOOL {
+        let out = Vec.with_capacity<i64>(total)
+        if x.dtype is .Float32 {
+            for v in x.f { out.push(if v != 0.0f32 { 1 } else { 0 }) }
+        } else {
+            for v in x.i { out.push(if v != 0 { 1 } else { 0 }) }
+        }
+        return Tensor { dtype: .Bool, dims: x.dims.clone(), f: [], i: out }
+    }
+    // Integer target (INT64, INT32, etc.)
+    if x.dtype is .Float32 {
+        let out = Vec.with_capacity<i64>(total)
+        for v in x.f { out.push(v.to_i64()) }
+        return Tensor { dtype: .Int64, dims: x.dims.clone(), f: [], i: out }
+    }
+    Tensor { dtype: .Int64, dims: x.dims.clone(), f: [], i: x.i.clone() }
+}
+
+priv fn conv1d_grouped_batch(
+    x: [f32],
+    w: [f32],
+    bias: [f32],
+    b: u64,
+    in_b: u64,
+    len: u64,
+    group: u64,
+    c_in_g: u64,
+    c_out_g: u64,
+    kw: u64,
+    st: u64,
+    p0: u64,
+    ol: u64,
+    act: Act,
+    mut dst: [f32]
+) {
+    let col_rows = c_in_g * kw
+    let col = Vec.filled(col_rows * ol, 0.0f32)
+    for g in 0..group {
+        let ci0 = g * c_in_g
+        let co0 = g * c_out_g
+        for ic in 0..c_in_g {
+            let src_c = b * in_b + (ci0 + ic) * len
+            for kx in 0..kw {
+                let cr = (ic * kw + kx) * ol
+                for ox in 0..ol {
+                    let ix = (ox * st + kx).to_i64() - p0.to_i64()
+                    col[cr + ox] = if ix >= 0 && ix < len.to_i64() { x[src_c + ix.to_u64()] } else { 0.0f32 }
+                }
+            }
+        }
+        let wb = co0 * col_rows
+        let yb = co0 * ol
+        let b_sub: [f32] = if bias.len() > 0 { bias[co0..co0 + c_out_g] } else { [] }
+        sgemm_nn_rows(
+            w[wb..wb + c_out_g * col_rows], 0, c_out_g,
+            col, col_rows, ol,
+            b_sub, act,
+            mut dst[yb..yb + c_out_g * ol]
+        )
+    }
+}
+
+// Write one im2col row-group. With zero padding every sample is in bounds, and
+// stride-1 rows are contiguous copies.
+@overflow(wrap)
+priv fn im2col_patch(
+    x: [f32],
+    src_c: u64,
+    wi: u64,
+    sh: u64,
+    sw: u64,
+    pti: i64,
+    pli: i64,
+    hi: i64,
+    wii: i64,
+    kh: u64,
+    kw: u64,
+    oh: u64,
+    ow: u64,
+    ic: u64,
+    pads_zero: bool,
+    mut col: [f32]
+) {
+    for ky in 0..kh {
+        for kx in 0..kw {
+            let cr = ((ic * kh + ky) * kw + kx) * oh * ow
+            for oy in 0..oh {
+                let iy = (oy * sh + ky).to_i64() - pti
+                let orow = cr + oy * ow
+                if !pads_zero && (iy < 0 || iy >= hi) {
+                    for ox in 0..ow { col[orow + ox] = 0.0f32 }
+                } else {
+                    let sr = src_c + iy.to_u64() * wi
+                    if pads_zero && sw == 1 {
+                        copy_f32(x, sr + kx, mut col, orow, ow)
+                    } else if pads_zero {
+                        for ox in 0..ow {
+                            col[orow + ox] = x[sr + ox * sw + kx]
+                        }
+                    } else {
+                        for ox in 0..ow {
+                            let ix = (ox * sw + kx).to_i64() - pli
+                            col[orow + ox] = if ix >= 0 && ix < wii { x[sr + ix.to_u64()] } else { 0.0f32 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn op_conv(n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64, mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let w = get_in(consts, slots, n.inputs[1])?
+    let bias: [f32] = if has_in(n, 2) { get_in(consts, slots, n.inputs[2])?.f.view_of() } else { [] }
+    let group = get_i(n, "group", 1).to_u64()
+    let strides_a = get_ints(n, "strides")
+    let pads_a = get_ints(n, "pads")
+    let rank = x.dims.len()
+
+    // 1D Convolution: X [B, C_in, L], W [C_out, C_in/g, K]
+    if rank == 3 {
+        let batch = x.dims[0]
+        let c_in = x.dims[1]
+        let len = x.dims[2]
+        let c_out = w.dims[0]
+        let c_in_g = w.dims[1]
+        let kw = w.dims[2]
+        let st = if strides_a.len() >= 1 { strides_a[0].to_u64() } else { 1u64 }
+        let p0 = if pads_a.len() >= 1 { pads_a[0].to_u64() } else { 0u64 }
+        let p1 = if pads_a.len() >= 2 { pads_a[1].to_u64() } else { p0 }
+        let ol = (len + p0 + p1 - kw) / st + 1
+        let out = take_f32(mut spare, batch * c_out * ol)
+
+        // Fast path 1: 1D pointwise (kw == 1, st == 1, pad == 0, group == 1)
+        if group == 1 && kw == 1 && st == 1 && p0 == 0 && p1 == 0 {
+            let in_b = c_in * len
+            let out_b = c_out * ol
+            if threads > 1 && batch >= 4 && batch * c_out * ol * c_in >= 65536 {
+                let wk = std.num.min(threads, std.tasks.Tasks.width())
+                let bp = std.num.max(1u64, (batch + wk - 1) / wk)
+                std.tasks.par_for_chunks_mut(mut out, bp * out_b) { idx, mut part =>
+                    let b0 = idx * bp
+                    let cnt = part.len() / out_b
+                    for db in 0..cnt {
+                        let b = b0 + db
+                        sgemm_nn_rows(
+                            w.f, 0, c_out,
+                            x.f.view_of()[b * in_b..(b + 1) * in_b], c_in, ol,
+                            bias, n.act,
+                            mut part[db * out_b..(db + 1) * out_b]
+                        )
+                    }
+                }
+            } else {
+                for b in 0..batch {
+                    sgemm_nn(
+                        w.f,
+                        x.f.view_of()[b * in_b..(b + 1) * in_b],
+                        c_out, ol, c_in,
+                        bias, n.act, threads,
+                        mut out.items.slice_mut(b * out_b, (b + 1) * out_b)
+                    )
+                }
+            }
+            return Tensor { dtype: .Float32, dims: [batch, c_out, ol], f: out, i: [] }
+        }
+
+        // Fast path 2: 1D depthwise (group == c_in == c_out, st == 1, p0 == p1)
+        if group == c_in && group == c_out && st == 1 && p0 == p1 {
+            conv1d_depthwise(x.f, batch, c_in, len, w.f, bias, kw, p0, n.act, threads, mut out)
+            return Tensor { dtype: .Float32, dims: [batch, c_out, ol], f: out, i: [] }
+        }
+
+        // General grouped 1D conv (e.g. rec.onnx group=14, c_in=56 -> c_in_g=4, c_out_g=4)
+        let c_out_g = c_out / group
+        let col_rows = c_in_g * kw
+        let in_b = c_in * len
+        let out_b = c_out * ol
+        let direct = st == 1 && p0 == p1 && ol == len
+        if threads > 1 && batch >= 2 && batch * c_out * ol * col_rows >= 65536 {
+            let wk = std.num.min(threads, std.tasks.Tasks.width())
+            let bp = std.num.max(1u64, (batch + wk - 1) / wk)
+            std.tasks.par_for_chunks_mut(mut out, bp * out_b) { idx, mut part =>
+                let b0 = idx * bp
+                let cnt = part.len() / out_b
+                for db in 0..cnt {
+                    if direct {
+                        conv1d_grouped_direct(
+                            x.f, w.f, bias, b0 + db, in_b, len, group, c_in_g, c_out_g, kw, p0, n.act,
+                            mut part[db * out_b..(db + 1) * out_b]
+                        )
+                    } else {
+                        conv1d_grouped_batch(
+                            x.f, w.f, bias, b0 + db, in_b, len, group, c_in_g, c_out_g, kw, st, p0, ol, n.act,
+                            mut part[db * out_b..(db + 1) * out_b]
+                        )
+                    }
+                }
+            }
+        } else {
+            for b in 0..batch {
+                if direct {
+                    conv1d_grouped_direct(
+                        x.f, w.f, bias, b, in_b, len, group, c_in_g, c_out_g, kw, p0, n.act,
+                        mut out.items.slice_mut(b * out_b, (b + 1) * out_b)
+                    )
+                } else {
+                    conv1d_grouped_batch(
+                        x.f, w.f, bias, b, in_b, len, group, c_in_g, c_out_g, kw, st, p0, ol, n.act,
+                        mut out.items.slice_mut(b * out_b, (b + 1) * out_b)
+                    )
+                }
+            }
+        }
+        return Tensor { dtype: .Float32, dims: [batch, c_out, ol], f: out, i: [] }
+    }
+
+    // 2D Convolution: X [B, C_in, H, W], W [C_out, C_in/g, KH, KW]
+    if rank != 4 { fail err("Conv expects rank 3 or 4, got $rank") }
+    let batch = x.dims[0]
+    let c_in = x.dims[1]
+    let h = x.dims[2]
+    let wi = x.dims[3]
+    let c_out = w.dims[0]
+    let c_in_g = w.dims[1]
+    let kh = w.dims[2]
+    let kw = w.dims[3]
+    let sh = if strides_a.len() >= 1 { strides_a[0].to_u64() } else { 1u64 }
+    let sw = if strides_a.len() >= 2 { strides_a[1].to_u64() } else { sh }
+    let pt = if pads_a.len() >= 1 { pads_a[0].to_u64() } else { 0u64 }
+    let pl = if pads_a.len() >= 2 { pads_a[1].to_u64() } else { pt }
+    let pb = if pads_a.len() >= 3 { pads_a[2].to_u64() } else { pt }
+    let pr = if pads_a.len() >= 4 { pads_a[3].to_u64() } else { pl }
+    let oh = (h + pt + pb - kh) / sh + 1
+    let ow = (wi + pl + pr - kw) / sw + 1
+    let out = take_f32(mut spare, batch * c_out * oh * ow)
+
+    // Fast path 1: 1x1 pointwise Conv2d
+    if group == 1 && kh == 1 && kw == 1 && sh == 1 && sw == 1 && pt == 0 && pl == 0 && pb == 0 && pr == 0 {
+        let spatial = oh * ow
+        let in_b = c_in * h * wi
+        let out_b = c_out * spatial
+        if threads > 1 && batch >= 4 && batch * out_b * c_in >= 65536 {
+            let wk = std.num.min(threads, std.tasks.Tasks.width())
+            let bp = std.num.max(1u64, (batch + wk - 1) / wk)
+            std.tasks.par_for_chunks_mut(mut out, bp * out_b) { idx, mut part =>
+                let b0 = idx * bp
+                let cnt = part.len() / out_b
+                for db in 0..cnt {
+                    let b = b0 + db
+                    sgemm_nn_rows(
+                        w.f, 0, c_out,
+                        x.f.view_of()[b * in_b..(b + 1) * in_b], c_in, spatial,
+                        bias, n.act,
+                        mut part[db * out_b..(db + 1) * out_b]
+                    )
+                }
+            }
+        } else {
+            for b in 0..batch {
+                sgemm_nn(
+                    w.f,
+                    x.f.view_of()[b * in_b..(b + 1) * in_b],
+                    c_out, spatial, c_in,
+                    bias, n.act, threads,
+                    mut out.items.slice_mut(b * out_b, (b + 1) * out_b)
+                )
+            }
+        }
+        return Tensor { dtype: .Float32, dims: [batch, c_out, oh, ow], f: out, i: [] }
+    }
+
+    // Fast path 2: Depthwise Conv2d (group == c_in == c_out, symmetric stride/pad)
+    if group == c_in && group == c_out && sh == sw && pt == pl && pt == pb && pt == pr {
+        conv2d_depthwise(x.f, batch, c_in, h, wi, w.f, bias, kh, kw, sh, pt, n.act, oh, ow, threads, mut out)
+        return Tensor { dtype: .Float32, dims: [batch, c_out, oh, ow], f: out, i: [] }
+    }
+
+    // General 2D im2col + SGEMM
+    let c_out_g = c_out / group
+    let col_rows = c_in_g * kh * kw
+    let spatial = oh * ow
+    let in_b = c_in * h * wi
+    let out_b = c_out * spatial
+    let hw = h * wi
+    let hi = h.to_i64()
+    let wii = wi.to_i64()
+    let pti = pt.to_i64()
+    let pli = pl.to_i64()
+    let pads_zero = pt == 0 && pl == 0 && pb == 0 && pr == 0
+
+    if threads > 1 && batch >= 4 && batch * c_out * spatial * col_rows >= 65536 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let bp = std.num.max(1u64, (batch + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut out, bp * out_b) { idx, mut part =>
+            let b0 = idx * bp
+            let cnt = part.len() / out_b
+            let col = Vec.filled(col_rows * spatial, 0.0f32)
+            for db in 0..cnt {
+                let b = b0 + db
+                for g in 0..group {
+                    let ci0 = g * c_in_g
+                    let co0 = g * c_out_g
+                    for ic in 0..c_in_g {
+                        let src_c = b * in_b + (ci0 + ic) * hw
+                        im2col_patch(x.f, src_c, wi, sh, sw, pti, pli, hi, wii, kh, kw, oh, ow, ic, pads_zero, mut col)
+                    }
+                    let wb = co0 * col_rows
+                    let yb = db * out_b + co0 * spatial
+                    let b_sub: [f32] = if bias.len() > 0 { bias[co0..co0 + c_out_g] } else { [] }
+                    sgemm_nn_rows(
+                        w.f.view_of()[wb..wb + c_out_g * col_rows], 0, c_out_g,
+                        col, col_rows, spatial,
+                        b_sub, n.act,
+                        mut part[yb..yb + c_out_g * spatial]
+                    )
+                }
+            }
+        }
+        return Tensor { dtype: .Float32, dims: [batch, c_out, oh, ow], f: out, i: [] }
+    }
+
+    let col = Vec.filled(col_rows * spatial, 0.0f32)
+    for b in 0..batch {
+        for g in 0..group {
+            let ci0 = g * c_in_g
+            let co0 = g * c_out_g
+            for ic in 0..c_in_g {
+                let src_c = b * in_b + (ci0 + ic) * hw
+                im2col_patch(x.f, src_c, wi, sh, sw, pti, pli, hi, wii, kh, kw, oh, ow, ic, pads_zero, mut col)
+            }
+            let wb = co0 * col_rows
+            let yb = b * out_b + co0 * spatial
+            let b_sub: [f32] = if bias.len() > 0 { bias[co0..co0 + c_out_g] } else { [] }
+            sgemm_nn(
+                w.f.view_of()[wb..wb + c_out_g * col_rows],
+                col,
+                c_out_g, spatial, col_rows,
+                b_sub, n.act, threads,
+                mut out.items.slice_mut(yb, yb + c_out_g * spatial)
+            )
+        }
+    }
+    Tensor { dtype: .Float32, dims: [batch, c_out, oh, ow], f: out, i: [] }
+}
+
+priv fn op_matmul(n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64, mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let a = get_in(consts, slots, n.inputs[0])?
+    let b = get_in(consts, slots, n.inputs[1])?
+    let ra = a.dims.len()
+    let rb = b.dims.len()
+    if ra == 0 || rb == 0 { fail err("MatMul requires rank >= 1") }
+    let left_vec = ra == 1
+    let right_vec = rb == 1
+    let la: Vec<u64> = if left_vec { [1u64, a.dims[0]] } else { a.dims.clone() }
+    let lb: Vec<u64> = if right_vec { [b.dims[0], 1u64] } else { b.dims.clone() }
+    let pa = la.len() - 2
+    let pb = lb.len() - 2
+    let m = la[pa]
+    let k = la[pa + 1]
+    let kb = lb[pb]
+    let cols = lb[pb + 1]
+    if k != kb { fail err("MatMul inner dims mismatch: $k vs $kb") }
+    let batch = broadcast_shape(la.view_of()[0..pa], lb.view_of()[0..pb])?
+    let sa = broadcast_strides(la.view_of()[0..pa], batch)
+    let sb = broadcast_strides(lb.view_of()[0..pb], batch)
+    let batch_st = strides_of(batch)
+    let out_dims = batch.clone()
+    if !left_vec { out_dims.push(m) }
+    if !right_vec { out_dims.push(cols) }
+    let nb = numel(batch)
+    let out = take_f32(mut spare, nb * m * cols)
+    if nb == 0 || m == 0 || cols == 0 {
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+    let amk = m * k
+    let bkn = k * cols
+    let cmn = m * cols
+    let empty_b: [f32] = []
+
+    // Shared right-hand weights, as in the recognizer projections: one GEMM over
+    // every batch row instead of repacking the same B for each batch.
+    let b_shared = b.f.len() == bkn && a.f.len() == nb * amk
+    if b_shared {
+        for s in sb {
+            if s != 0 { b_shared = false }
+        }
+    }
+    if b_shared && nb > 1 {
+        sgemm_nn(a.f, b.f, nb * m, cols, k, empty_b, .None, threads, mut out)
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+
+    if threads > 1 && nb >= 4 && nb * cmn * k >= 65536 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let bp = std.num.max(1u64, (nb + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut out, bp * cmn) { idx, mut part =>
+            let b0 = idx * bp
+            let cnt = part.len() / cmn
+            for db in 0..cnt {
+                let bi = b0 + db
+                let ao = bcast_idx(bi, batch, batch_st, sa) * amk
+                let bo = bcast_idx(bi, batch, batch_st, sb) * bkn
+                sgemm_nn_rows(
+                    a.f.view_of()[ao..ao + amk], 0, m,
+                    b.f.view_of()[bo..bo + bkn], k, cols,
+                    empty_b, .None,
+                    mut part[db * cmn..(db + 1) * cmn]
+                )
+            }
+        }
+    } else {
+        for bi in 0..nb {
+            let ao = bcast_idx(bi, batch, batch_st, sa) * amk
+            let bo = bcast_idx(bi, batch, batch_st, sb) * bkn
+            sgemm_nn_rows(
+                a.f.view_of()[ao..ao + amk], 0, m,
+                b.f.view_of()[bo..bo + bkn], k, cols,
+                empty_b, .None,
+                mut out.items.slice_mut(bi * cmn, (bi + 1) * cmn)
+            )
+        }
+    }
+    Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+}
+
+priv fn op_gemm(n: OpNode, consts: [Tensor], slots: [Tensor]) -> Tensor fails { Error } {
+    let a = get_in(consts, slots, n.inputs[0])?
+    let b = get_in(consts, slots, n.inputs[1])?
+    let ta = get_i(n, "transA", 0) != 0
+    let tb = get_i(n, "transB", 0) != 0
+    let alpha = get_f(n, "alpha", 1.0f32)
+    let beta = get_f(n, "beta", 1.0f32)
+    let m = if ta { a.dims[1] } else { a.dims[0] }
+    let k = if ta { a.dims[0] } else { a.dims[1] }
+    let cols = if tb { b.dims[0] } else { b.dims[1] }
+    let out = Vec.filled(m * cols, 0.0f32)
+    let bias: [f32] = if has_in(n, 2) && beta == 1.0f32 {
+        let c = get_in(consts, slots, n.inputs[2])?
+        if c.f.len() == cols { c.f.view_of() } else { [] }
+    } else { [] }
+
+    if !ta && tb && alpha == 1.0f32 && (bias.len() == cols || !has_in(n, 2)) {
+        sgemm_nt_rows(a.f, 0, m, b.f, k, cols, bias, .None, mut out)
+        return Tensor { dtype: .Float32, dims: [m, cols], f: out, i: [] }
+    }
+    for r in 0..m {
+        for j in 0..cols {
+            let acc: f32 = 0.0f32
+            for kk in 0..k {
+                let av = if ta { a.f[kk * m + r] } else { a.f[r * k + kk] }
+                let bv = if tb { b.f[j * k + kk] } else { b.f[kk * cols + j] }
+                acc = std.f32.fma(av, bv, acc)
+            }
+            out[r * cols + j] = alpha * acc
+        }
+    }
+    if has_in(n, 2) && beta != 0.0f32 {
+        let c = get_in(consts, slots, n.inputs[2])?
+        let out_dims: Vec<u64> = [m, cols]
+        let ost = strides_of(out_dims)
+        let cst = broadcast_strides(c.dims, out_dims)
+        for idx in 0..m * cols {
+            out[idx] += beta * c.f[bcast_idx(idx, out_dims, ost, cst)]
+        }
+    }
+    Tensor { dtype: .Float32, dims: [m, cols], f: out, i: [] }
+}
+
+@overflow(wrap)
+priv fn op_layernorm(n: OpNode, consts: [Tensor], slots: [Tensor]) -> Tensor fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let sc = get_in(consts, slots, n.inputs[1])?
+    let has_b = has_in(n, 2)
+    let b: [f32] = if has_b { get_in(consts, slots, n.inputs[2])?.f.view_of() } else { [] }
+    let ax = norm_axis(get_i(n, "axis", -1), x.dims.len())?
+    let eps = get_f(n, "epsilon", 1e-5f32)
+    let outer: u64 = 1
+    for d in 0..ax { outer *= x.dims[d] }
+    let inner: u64 = 1
+    for d in ax..x.dims.len() { inner *= x.dims[d] }
+    let out = Vec.filled(outer * inner, 0.0f32)
+    let xf = x.f.view_of()
+    let scf = sc.f.view_of()
+    let of = out.items.slice_mut(0, outer * inner)
+    let inv_n = 1.0f32 / inner.to_f32()
+
+    for r in 0..outer {
+        let base = r * inner
+        let sum_v = std.simd.f32x8.splat(0.0f32)
+        let j: u64 = 0
+        while j + 8 <= inner {
+            sum_v = std.simd.f32x8.add(sum_v, std.simd.f32x8.load_slice(xf, base + j))
+            j += 8
+        }
+        let sum = std.simd.f32x8.reduce_add(sum_v)
+        while j < inner { sum += xf[base + j]; j += 1 }
+        let mean = sum * inv_n
+
+        let vm = std.simd.f32x8.splat(mean)
+        let var_v = std.simd.f32x8.splat(0.0f32)
+        j = 0
+        while j + 8 <= inner {
+            let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(xf, base + j), vm)
+            var_v = std.simd.f32x8.fma(d, d, var_v)
+            j += 8
+        }
+        let vs = std.simd.f32x8.reduce_add(var_v)
+        while j < inner {
+            let d = xf[base + j] - mean
+            vs = std.f32.fma(d, d, vs)
+            j += 1
+        }
+        let inv_std = 1.0f32 / std.f32.sqrt(vs * inv_n + eps)
+        let vis = std.simd.f32x8.splat(inv_std)
+
+        j = 0
+        if has_b {
+            while j + 8 <= inner {
+                let d = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(xf, base + j), vm), vis)
+                let yv = std.simd.f32x8.fma(d, std.simd.f32x8.load_slice(scf, j), std.simd.f32x8.load_slice(b, j))
+                std.simd.f32x8.store_slice(yv, mut of, base + j)
+                j += 8
+            }
+            while j < inner {
+                of[base + j] = std.f32.fma((xf[base + j] - mean) * inv_std, scf[j], b[j])
+                j += 1
+            }
+        } else {
+            while j + 8 <= inner {
+                let d = std.simd.f32x8.mul(std.simd.f32x8.sub(std.simd.f32x8.load_slice(xf, base + j), vm), vis)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(d, std.simd.f32x8.load_slice(scf, j)), mut of, base + j)
+                j += 8
+            }
+            while j < inner {
+                of[base + j] = (xf[base + j] - mean) * inv_std * scf[j]
+                j += 1
+            }
+        }
+    }
+    Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }
+}
+
+@overflow(wrap)
+priv fn op_batchnorm(n: OpNode, consts: [Tensor], slots: [Tensor]) -> Tensor fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let sc = get_in(consts, slots, n.inputs[1])?
+    let b = get_in(consts, slots, n.inputs[2])?
+    let mean = get_in(consts, slots, n.inputs[3])?
+    let var_t = get_in(consts, slots, n.inputs[4])?
+    let eps = get_f(n, "epsilon", 1e-5f32)
+    let batch = x.dims[0]
+    let c_ch = x.dims[1]
+    let spatial = x.len() / (batch * c_ch)
+    let out = Vec.filled(x.len(), 0.0f32)
+    let xf = x.f.view_of()
+    let of = out.items.slice_mut(0, x.len())
+
+    for c in 0..c_ch {
+        let mul = sc.f[c] / std.f32.sqrt(var_t.f[c] + eps)
+        let add = b.f[c] - mean.f[c] * mul
+        let vm = std.simd.f32x8.splat(mul)
+        let va = std.simd.f32x8.splat(add)
+        for bi in 0..batch {
+            let base = (bi * c_ch + c) * spatial
+            let j: u64 = 0
+            while j + 8 <= spatial {
+                let v = std.simd.f32x8.fma(std.simd.f32x8.load_slice(xf, base + j), vm, va)
+                std.simd.f32x8.store_slice(v, mut of, base + j)
+                j += 8
+            }
+            while j < spatial {
+                of[base + j] = std.f32.fma(xf[base + j], mul, add)
+                j += 1
+            }
+        }
+    }
+    Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }
+}
+
+@overflow(wrap)
+priv fn softmax_row_simd(src: [f32], sbase: u64, dim: u64, mut dst: [f32], dbase: u64) {
+    let mx = src[sbase]
+    let j: u64 = 0
+    if dim >= 8 {
+        let vmx = std.simd.f32x8.load_slice(src, sbase)
+        j = 8
+        while j + 8 <= dim {
+            vmx = std.simd.f32x8.max(vmx, std.simd.f32x8.load_slice(src, sbase + j))
+            j += 8
+        }
+        mx = std.simd.f32x8.reduce_max(vmx)
+    }
+    while j < dim {
+        if src[sbase + j] > mx { mx = src[sbase + j] }
+        j += 1
+    }
+    let vmx = std.simd.f32x8.splat(mx)
+    let vsum = std.simd.f32x8.splat(0.0f32)
+    let k: u64 = 0
+    while k + 8 <= dim {
+        let e = exp_vec8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(src, sbase + k), vmx))
+        std.simd.f32x8.store_slice(e, mut dst, dbase + k)
+        vsum = std.simd.f32x8.add(vsum, e)
+        k += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(vsum)
+    while k < dim {
+        let e = std.f32.exp(src[sbase + k] - mx)
+        dst[dbase + k] = e
+        sum += e
+        k += 1
+    }
+    let inv = 1.0f32 / sum
+    let vinv = std.simd.f32x8.splat(inv)
+    let m: u64 = 0
+    while m + 8 <= dim {
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(dst, dbase + m), vinv), mut dst, dbase + m)
+        m += 8
+    }
+    while m < dim {
+        dst[dbase + m] *= inv
+        m += 1
+    }
+}
+
+// Softmax over `dim` with stride `inner`. Vectorizes across the contiguous inner axis.
+@overflow(wrap)
+priv fn softmax_strided(src: [f32], sbase: u64, dim: u64, inner: u64, mut dst: [f32], dbase: u64) {
+    let k: u64 = 0
+    while k + 8 <= inner {
+        let vmax = std.simd.f32x8.load_slice(src, sbase + k)
+        for j in 1..dim {
+            vmax = std.simd.f32x8.max(vmax, std.simd.f32x8.load_slice(src, sbase + j * inner + k))
+        }
+        let vsum = std.simd.f32x8.splat(0.0f32)
+        for j in 0..dim {
+            let e = exp_vec8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(src, sbase + j * inner + k), vmax))
+            std.simd.f32x8.store_slice(e, mut dst, dbase + j * inner + k)
+            vsum = std.simd.f32x8.add(vsum, e)
+        }
+        for j in 0..dim {
+            let e = std.simd.f32x8.load_slice(dst, dbase + j * inner + k)
+            std.simd.f32x8.store_slice(std.simd.f32x8.div(e, vsum), mut dst, dbase + j * inner + k)
+        }
+        k += 8
+    }
+    while k < inner {
+        let mx = src[sbase + k]
+        for j in 1..dim {
+            let v = src[sbase + j * inner + k]
+            if v > mx { mx = v }
+        }
+        let sum: f32 = 0.0f32
+        for j in 0..dim {
+            let e = std.f32.exp(src[sbase + j * inner + k] - mx)
+            dst[dbase + j * inner + k] = e
+            sum += e
+        }
+        let inv = 1.0f32 / sum
+        for j in 0..dim { dst[dbase + j * inner + k] *= inv }
+        k += 1
+    }
+}
+
+@overflow(wrap)
+// Attention tails underflow to denormals, and those stall the following AV multiply.
+@overflow(wrap)
+priv fn flush_denorm_row(mut dst: [f32], dbase: u64, dim: u64) {
+    let j: u64 = 0
+    while j + 8 <= dim {
+        let b0 = dst[dbase + j].to_bits()
+        let b1 = dst[dbase + j + 1].to_bits()
+        let b2 = dst[dbase + j + 2].to_bits()
+        let b3 = dst[dbase + j + 3].to_bits()
+        let b4 = dst[dbase + j + 4].to_bits()
+        let b5 = dst[dbase + j + 5].to_bits()
+        let b6 = dst[dbase + j + 6].to_bits()
+        let b7 = dst[dbase + j + 7].to_bits()
+        if ((b0 >> 23) & 255) == 0 && (b0 & 0x7fffff) != 0 { dst[dbase + j] = 0.0f32 }
+        if ((b1 >> 23) & 255) == 0 && (b1 & 0x7fffff) != 0 { dst[dbase + j + 1] = 0.0f32 }
+        if ((b2 >> 23) & 255) == 0 && (b2 & 0x7fffff) != 0 { dst[dbase + j + 2] = 0.0f32 }
+        if ((b3 >> 23) & 255) == 0 && (b3 & 0x7fffff) != 0 { dst[dbase + j + 3] = 0.0f32 }
+        if ((b4 >> 23) & 255) == 0 && (b4 & 0x7fffff) != 0 { dst[dbase + j + 4] = 0.0f32 }
+        if ((b5 >> 23) & 255) == 0 && (b5 & 0x7fffff) != 0 { dst[dbase + j + 5] = 0.0f32 }
+        if ((b6 >> 23) & 255) == 0 && (b6 & 0x7fffff) != 0 { dst[dbase + j + 6] = 0.0f32 }
+        if ((b7 >> 23) & 255) == 0 && (b7 & 0x7fffff) != 0 { dst[dbase + j + 7] = 0.0f32 }
+        j += 8
+    }
+    while j < dim {
+        let bits = dst[dbase + j].to_bits()
+        if ((bits >> 23) & 255) == 0 && (bits & 0x7fffff) != 0 {
+            dst[dbase + j] = 0.0f32
+        }
+        j += 1
+    }
+}
+
+// Softmax a row that already lives in dst.
+@overflow(wrap)
+priv fn softmax_row_inplace(mut dst: [f32], dbase: u64, dim: u64) {
+    let mx = dst[dbase]
+    let j: u64 = 0
+    if dim >= 8 {
+        let vmx = std.simd.f32x8.load_slice(dst, dbase)
+        j = 8
+        while j + 8 <= dim {
+            vmx = std.simd.f32x8.max(vmx, std.simd.f32x8.load_slice(dst, dbase + j))
+            j += 8
+        }
+        mx = std.simd.f32x8.reduce_max(vmx)
+    }
+    while j < dim {
+        if dst[dbase + j] > mx { mx = dst[dbase + j] }
+        j += 1
+    }
+    let vmx = std.simd.f32x8.splat(mx)
+    let vsum = std.simd.f32x8.splat(0.0f32)
+    let k: u64 = 0
+    while k + 8 <= dim {
+        let e = exp_vec8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(dst, dbase + k), vmx))
+        std.simd.f32x8.store_slice(e, mut dst, dbase + k)
+        vsum = std.simd.f32x8.add(vsum, e)
+        k += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(vsum)
+    while k < dim {
+        let e = std.f32.exp(dst[dbase + k] - mx)
+        dst[dbase + k] = e
+        sum += e
+        k += 1
+    }
+    let inv = 1.0f32 / sum
+    let vinv = std.simd.f32x8.splat(inv)
+    let m: u64 = 0
+    while m + 8 <= dim {
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(dst, dbase + m), vinv), mut dst, dbase + m)
+        m += 8
+    }
+    while m < dim {
+        dst[dbase + m] *= inv
+        m += 1
+    }
+    flush_denorm_row(mut dst, dbase, dim)
+}
+
+// score = qk * scale - rel + mask, then softmax over the last axis.
+// qk is [B, H, T, T], rel is [1, H, T, T], mask is [B, 1, 1, T].
+@overflow(wrap)
+priv fn attn_score_row(
+    qk: [f32],
+    qoff: u64,
+    scale: f32,
+    rel: [f32],
+    roff: u64,
+    mask: [f32],
+    moff: u64,
+    dim: u64,
+    mut dst: [f32],
+    doff: u64
+) {
+    let vs = std.simd.f32x8.splat(scale)
+    let j: u64 = 0
+    while j + 8 <= dim {
+        let v = std.simd.f32x8.mul(std.simd.f32x8.load_slice(qk, qoff + j), vs)
+        let v = std.simd.f32x8.sub(v, std.simd.f32x8.load_slice(rel, roff + j))
+        let v = std.simd.f32x8.add(v, std.simd.f32x8.load_slice(mask, moff + j))
+        std.simd.f32x8.store_slice(v, mut dst, doff + j)
+        j += 8
+    }
+    while j < dim {
+        dst[doff + j] = qk[qoff + j] * scale - rel[roff + j] + mask[moff + j]
+        j += 1
+    }
+}
+
+priv fn op_attn_softmax(n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64, mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let qk = get_in(consts, slots, n.inputs[0])?
+    let scale_t = get_in(consts, slots, n.inputs[1])?
+    let rel = get_in(consts, slots, n.inputs[2])?
+    let mask = get_in(consts, slots, n.inputs[3])?
+    if qk.dims.len() != 4 || scale_t.f.len() != 1 {
+        fail err("AttnSoftmax expects rank-4 scores and a scalar scale")
+    }
+    let batch = qk.dims[0]
+    let heads = qk.dims[1]
+    let tq = qk.dims[2]
+    let tk = qk.dims[3]
+    if tq != tk { fail err("AttnSoftmax expects square scores") }
+    let rel_ok = (rel.dims.len() == 4 && rel.dims[0] == 1 && rel.dims[1] == heads && rel.dims[2] == tq && rel.dims[3] == tk)
+        || (rel.dims.len() == 3 && rel.dims[0] == heads && rel.dims[1] == tq && rel.dims[2] == tk)
+    let mask_ok = mask.dims.len() == 4 && mask.dims[0] == batch && mask.dims[1] == 1 && mask.dims[2] == 1 && mask.dims[3] == tk
+    if !rel_ok || !mask_ok { fail err("AttnSoftmax bias shape mismatch") }
+    let rows = batch * heads * tq
+    let out = take_f32(mut spare, rows * tk)
+    let scale = scale_t.f[0]
+    if threads > 1 && rows >= 4 && rows * tk >= 16384 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let rp = std.num.max(1u64, (rows + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut out, rp * tk) { idx, mut part =>
+            let r0 = idx * rp
+            let cnt = part.len() / tk
+            for dr in 0..cnt {
+                let row = r0 + dr
+                let b = row / (heads * tq)
+                let ht = row % (heads * tq)
+                let h = ht / tq
+                let q = ht % tq
+                let qoff = row * tk
+                let roff = (h * tq + q) * tk
+                let moff = b * tk
+                attn_score_row(qk.f, qoff, scale, rel.f, roff, mask.f, moff, tk, mut part, dr * tk)
+                softmax_row_inplace(mut part, dr * tk, tk)
+            }
+        }
+    } else {
+        for row in 0..rows {
+            let b = row / (heads * tq)
+            let ht = row % (heads * tq)
+            let h = ht / tq
+            let q = ht % tq
+            let qoff = row * tk
+            let roff = (h * tq + q) * tk
+            let moff = b * tk
+            attn_score_row(qk.f, qoff, scale, rel.f, roff, mask.f, moff, tk, mut out, qoff)
+            softmax_row_inplace(mut out, qoff, tk)
+        }
+    }
+    Tensor { dtype: .Float32, dims: qk.dims.clone(), f: out, i: [] }
+}
+
+// out[b, h, c, w] = sum_y feat[b, h, c, y, w] * attn[b, h, 0, y, w]
+@overflow(wrap)
+priv fn op_attn_pool(n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64, mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let a = get_in(consts, slots, n.inputs[0])?
+    let b = get_in(consts, slots, n.inputs[1])?
+    let feat_is_a = a.dims.len() == 5 && b.dims.len() == 5 && b.dims[2] == 1 && a.dims[2] != 1
+    let feat = if feat_is_a { a } else { b }
+    let attn = if feat_is_a { b } else { a }
+    if feat.dims.len() != 5 || attn.dims.len() != 5 { fail err("AttnPool expects rank-5 inputs") }
+    if attn.dims[0] != feat.dims[0] || attn.dims[1] != feat.dims[1] || attn.dims[2] != 1 || attn.dims[3] != feat.dims[3] || attn.dims[4] != feat.dims[4] {
+        fail err("AttnPool shape mismatch")
+    }
+    let batch = feat.dims[0]
+    let heads = feat.dims[1]
+    let ch = feat.dims[2]
+    let hh = feat.dims[3]
+    let ww = feat.dims[4]
+    let rows = batch * heads * ch
+    let out = take_f32(mut spare, rows * ww)
+    if threads > 1 && rows >= 4 && rows * ww >= 16384 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let rp = std.num.max(1u64, (rows + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut out, rp * ww) { idx, mut part =>
+            let r0 = idx * rp
+            let cnt = part.len() / ww
+            for dr in 0..cnt {
+                let row = r0 + dr
+                let bh = row / ch
+                let b_i = bh / heads
+                let h_i = bh % heads
+                let c_i = row % ch
+                let fbase = ((b_i * heads + h_i) * ch + c_i) * hh * ww
+                let abase = (b_i * heads + h_i) * hh * ww
+                let dst = dr * ww
+                for x in 0..ww { part[dst + x] = 0.0f32 }
+                for y in 0..hh {
+                    let fo = fbase + y * ww
+                    let ao = abase + y * ww
+                    let x: u64 = 0
+                    while x + 8 <= ww {
+                        let fv = std.simd.f32x8.load_slice(feat.f, fo + x)
+                        let av = std.simd.f32x8.load_slice(attn.f, ao + x)
+                        let ov = std.simd.f32x8.load_slice(part, dst + x)
+                        std.simd.f32x8.store_slice(std.simd.f32x8.fma(fv, av, ov), mut part, dst + x)
+                        x += 8
+                    }
+                    while x < ww {
+                        part[dst + x] = part[dst + x] + feat.f[fo + x] * attn.f[ao + x]
+                        x += 1
+                    }
+                }
+            }
+        }
+    } else {
+        for row in 0..rows {
+            let bh = row / ch
+            let b_i = bh / heads
+            let h_i = bh % heads
+            let c_i = row % ch
+            let fbase = ((b_i * heads + h_i) * ch + c_i) * hh * ww
+            let abase = (b_i * heads + h_i) * hh * ww
+            let dst = row * ww
+            for x in 0..ww { out[dst + x] = 0.0f32 }
+            for y in 0..hh {
+                let fo = fbase + y * ww
+                let ao = abase + y * ww
+                let x: u64 = 0
+                while x + 8 <= ww {
+                    let fv = std.simd.f32x8.load_slice(feat.f, fo + x)
+                    let av = std.simd.f32x8.load_slice(attn.f, ao + x)
+                    let ov = std.simd.f32x8.load_slice(out, dst + x)
+                    std.simd.f32x8.store_slice(std.simd.f32x8.fma(fv, av, ov), mut out, dst + x)
+                    x += 8
+                }
+                while x < ww {
+                    out[dst + x] = out[dst + x] + feat.f[fo + x] * attn.f[ao + x]
+                    x += 1
+                }
+            }
+        }
+    }
+    Tensor { dtype: .Float32, dims: [batch, heads, ch, ww], f: out, i: [] }
+}
+
+priv fn op_softmax(n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let ax = norm_axis(get_i(n, "axis", -1), x.dims.len())?
+    let outer: u64 = 1
+    for d in 0..ax { outer *= x.dims[d] }
+    let dim = x.dims[ax]
+    let inner: u64 = 1
+    for d in (ax + 1)..x.dims.len() { inner *= x.dims[d] }
+    let out = Vec.filled(x.len(), 0.0f32)
+
+    if inner == 1 {
+        if threads > 1 && outer >= 4 && outer * dim >= 16384 {
+            let wk = std.num.min(threads, std.tasks.Tasks.width())
+            let rp = std.num.max(1u64, (outer + wk - 1) / wk)
+            std.tasks.par_for_chunks_mut(mut out, rp * dim) { idx, mut part =>
+                let r0 = idx * rp
+                let cnt = part.len() / dim
+                for dr in 0..cnt {
+                    softmax_row_simd(x.f, (r0 + dr) * dim, dim, mut part, dr * dim)
+                }
+            }
+        } else {
+            for r in 0..outer {
+                softmax_row_simd(x.f, r * dim, dim, mut out, r * dim)
+            }
+        }
+    } else if threads > 1 && outer >= 4 && outer * dim * inner >= 16384 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let rp = std.num.max(1u64, (outer + wk - 1) / wk)
+        let block = dim * inner
+        std.tasks.par_for_chunks_mut(mut out, rp * block) { idx, mut part =>
+            let r0 = idx * rp
+            let cnt = part.len() / block
+            for dr in 0..cnt {
+                softmax_strided(x.f, (r0 + dr) * block, dim, inner, mut part, dr * block)
+            }
+        }
+    } else {
+        for r in 0..outer {
+            softmax_strided(x.f, r * dim * inner, dim, inner, mut out, r * dim * inner)
+        }
+    }
+    Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }
+}
+
+priv fn op_pool2d(n: OpNode, consts: [Tensor], slots: [Tensor], is_max: bool) -> Tensor fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let ks = get_ints(n, "kernel_shape")
+    let st = get_ints(n, "strides")
+    let pd = get_ints(n, "pads")
+    let kh = ks[0].to_u64()
+    let kw = ks[1].to_u64()
+    let sh = if st.len() >= 1 { st[0].to_u64() } else { 1u64 }
+    let sw = if st.len() >= 2 { st[1].to_u64() } else { sh }
+    let pt = if pd.len() >= 1 { pd[0].to_u64() } else { 0u64 }
+    let pl = if pd.len() >= 2 { pd[1].to_u64() } else { pt }
+    let pb = if pd.len() >= 3 { pd[2].to_u64() } else { pt }
+    let pr = if pd.len() >= 4 { pd[3].to_u64() } else { pl }
+    let include_pad = get_i(n, "count_include_pad", 0) != 0
+    let batch = x.dims[0]
+    let c_ch = x.dims[1]
+    let h = x.dims[2]
+    let w = x.dims[3]
+    let oh = (h + pt + pb - kh) / sh + 1
+    let ow = (w + pl + pr - kw) / sw + 1
+    let out = Vec.filled(batch * c_ch * oh * ow, 0.0f32)
+    let hi = h.to_i64()
+    let wi = w.to_i64()
+    let pti = pt.to_i64()
+    let pli = pl.to_i64()
+
+    for b in 0..batch {
+        for c in 0..c_ch {
+            let xb = (b * c_ch + c) * h * w
+            let yb = (b * c_ch + c) * oh * ow
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    if is_max {
+                        let mx = -3.4028234e38f32
+                        for ky in 0..kh {
+                            let iy = (oy * sh + ky).to_i64() - pti
+                            if iy >= 0 && iy < hi {
+                                let sr = xb + iy.to_u64() * w
+                                for kx in 0..kw {
+                                    let ix = (ox * sw + kx).to_i64() - pli
+                                    if ix >= 0 && ix < wi {
+                                        let v = x.f[sr + ix.to_u64()]
+                                        if v > mx { mx = v }
+                                    }
+                                }
+                            }
+                        }
+                        out[yb + oy * ow + ox] = mx
+                    } else {
+                        let sum: f32 = 0.0f32
+                        let cnt: u64 = 0
+                        for ky in 0..kh {
+                            let iy = (oy * sh + ky).to_i64() - pti
+                            if iy >= 0 && iy < hi {
+                                let sr = xb + iy.to_u64() * w
+                                for kx in 0..kw {
+                                    let ix = (ox * sw + kx).to_i64() - pli
+                                    if ix >= 0 && ix < wi {
+                                        sum += x.f[sr + ix.to_u64()]
+                                        cnt += 1
+                                    }
+                                }
+                            }
+                        }
+                        let denom = if include_pad { (kh * kw).to_f32() } else { std.num.max(cnt, 1u64).to_f32() }
+                        out[yb + oy * ow + ox] = sum / denom
+                    }
+                }
+            }
+        }
+    }
+    Tensor { dtype: .Float32, dims: [batch, c_ch, oh, ow], f: out, i: [] }
+}
+
+priv fn op_resize(n: OpNode, consts: [Tensor], slots: [Tensor]) -> Tensor fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let rank = x.dims.len()
+    let out_dims = x.dims.clone()
+    if has_in(n, 3) {
+        let sz = get_in(consts, slots, n.inputs[3])?
+        if sz.i.len() == rank {
+            for d in 0..rank { out_dims[d] = sz.i[d].to_u64() }
+        }
+    } else if has_in(n, 2) {
+        let sc = get_in(consts, slots, n.inputs[2])?
+        if sc.f.len() == rank {
+            for d in 0..rank { out_dims[d] = std.f32.floor(x.dims[d].to_f32() * sc.f[d]).to_u64() }
+        }
+    }
+    // Fast path for 4D NCHW nearest asymmetric floor (det.onnx / tsr_split.onnx)
+    if rank == 4 && out_dims[0] == x.dims[0] && out_dims[1] == x.dims[1] {
+        let b = x.dims[0]
+        let c = x.dims[1]
+        let ih = x.dims[2]
+        let iw = x.dims[3]
+        let oh = out_dims[2]
+        let ow = out_dims[3]
+        let out = Vec.filled(b * c * oh * ow, 0.0f32)
+        let y_map = Vec.with_capacity<u64>(oh)
+        for oy in 0..oh {
+            let iy = std.num.min(ih - 1, (oy * ih) / oh)
+            y_map.push(iy)
+        }
+        let x_map = Vec.with_capacity<u64>(ow)
+        for ox in 0..ow {
+            let ix = std.num.min(iw - 1, (ox * iw) / ow)
+            x_map.push(ix)
+        }
+        let planes = b * c
+        for p in 0..planes {
+            let xb = p * ih * iw
+            let yb = p * oh * ow
+            for oy in 0..oh {
+                let sr = xb + y_map[oy] * iw
+                let dr = yb + oy * ow
+                for ox in 0..ow {
+                    out[dr + ox] = x.f[sr + x_map[ox]]
+                }
+            }
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+    fail err("Resize only supports 4D NCHW nearest")
+}
+
+priv fn op_depth_to_space(n: OpNode, consts: [Tensor], slots: [Tensor]) -> Tensor fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let bs = get_i(n, "blocksize", 2).to_u64()
+    let mode = get_s(n, "mode", "DCR")
+    let b = x.dims[0]
+    let c_in = x.dims[1]
+    let h = x.dims[2]
+    let w = x.dims[3]
+    let c_out = c_in / (bs * bs)
+    let oh = h * bs
+    let ow = w * bs
+    let out = Vec.filled(b * c_out * oh * ow, 0.0f32)
+    let crd = mode == "CRD"
+    for bi in 0..b {
+        for co in 0..c_out {
+            for bh in 0..bs {
+                for bw in 0..bs {
+                    let ci = if crd { (co * bs + bh) * bs + bw } else { (bh * bs + bw) * c_out + co }
+                    let xb = (bi * c_in + ci) * h * w
+                    let yb = (bi * c_out + co) * oh * ow
+                    for y in 0..h {
+                        let sr = xb + y * w
+                        let dr = yb + (y * bs + bh) * ow + bw
+                        for xx in 0..w {
+                            out[dr + xx * bs] = x.f[sr + xx]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Tensor { dtype: .Float32, dims: [b, c_out, oh, ow], f: out, i: [] }
+}
+
+@overflow(wrap)
+priv fn reduce_inner_row(xf: [f32], ib0: u64, red_count: u64, inner: u64, scale: f32, mut of: [f32], ob: u64) {
+    let j: u64 = 0
+    let vsc = std.simd.f32x8.splat(scale)
+    while j + 8 <= inner {
+        let acc = std.simd.f32x8.splat(0.0f32)
+        for r in 0..red_count {
+            acc = std.simd.f32x8.add(acc, std.simd.f32x8.load_slice(xf, ib0 + r * inner + j))
+        }
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(acc, vsc), mut of, ob + j)
+        j += 8
+    }
+    while j < inner {
+        let sum: f32 = 0.0f32
+        for r in 0..red_count { sum += xf[ib0 + r * inner + j] }
+        of[ob + j] = sum * scale
+        j += 1
+    }
+}
+
+priv fn op_reduce(n: OpNode, consts: [Tensor], slots: [Tensor], is_mean: bool, threads: u64) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let keepdims = get_i(n, "keepdims", 1) != 0
+    let rank = x.dims.len()
+    let axes_mask = Vec.filled(rank, false)
+    if has_in(n, 1) {
+        let ax_t = get_in(consts, slots, n.inputs[1])?
+        for a in ax_t.i {
+            axes_mask[norm_axis(a, rank)?] = true
+        }
+    } else {
+        let ax_a = get_ints(n, "axes")
+        if ax_a.is_empty() {
+            for d in 0..rank { axes_mask[d] = true }
+        } else {
+            for a in ax_a { axes_mask[norm_axis(a, rank)?] = true }
+        }
+    }
+    let out_dims: Vec<u64> = []
+    let kept_dims: Vec<u64> = []
+    let red_count: u64 = 1
+    for d in 0..rank {
+        if axes_mask[d] {
+            red_count *= x.dims[d]
+            kept_dims.push(1u64)
+            if keepdims { out_dims.push(1u64) }
+        } else {
+            kept_dims.push(x.dims[d])
+            out_dims.push(x.dims[d])
+        }
+    }
+    let out_n = numel(out_dims)
+    let x_st = strides_of(x.dims)
+    let o_st = strides_of(kept_dims)
+    let total = x.len()
+
+    if x.dtype is .Float32 {
+        let out = Vec.filled(out_n, 0.0f32)
+        // Check if reduced axes form a single contiguous range [first_a..=last_a]
+        let first_a: u64 = rank
+        let last_a: u64 = 0
+        let contig = true
+        for d in 0..rank {
+            if axes_mask[d] {
+                if first_a == rank { first_a = d }
+                last_a = d
+            }
+        }
+        if first_a < rank {
+            for d in first_a..(last_a + 1) {
+                if !axes_mask[d] { contig = false }
+            }
+        }
+        if contig && first_a < rank {
+            let outer: u64 = 1
+            for d in 0..first_a { outer *= x.dims[d] }
+            let inner: u64 = 1
+            for d in (last_a + 1)..rank { inner *= x.dims[d] }
+            let xf = x.f.view_of()
+            let of = out.items.slice_mut(0, out_n)
+            let scale = if is_mean && red_count > 0 { 1.0f32 / red_count.to_f32() } else { 1.0f32 }
+            if inner == 1 {
+                if threads > 1 && outer >= 4 && total >= 65536 {
+                    let wk = std.num.min(threads, std.tasks.Tasks.width())
+                    let rp = std.num.max(1u64, (outer + wk - 1) / wk)
+                    std.tasks.par_for_chunks_mut(mut out, rp) { idx, mut part =>
+                        let o0 = idx * rp
+                        for j in 0..part.len() {
+                            let base = (o0 + j) * red_count
+                            let vacc = std.simd.f32x8.splat(0.0f32)
+                            let t: u64 = 0
+                            while t + 8 <= red_count {
+                                vacc = std.simd.f32x8.add(vacc, std.simd.f32x8.load_slice(x.f, base + t))
+                                t += 8
+                            }
+                            let sum = std.simd.f32x8.reduce_add(vacc)
+                            while t < red_count { sum += x.f[base + t]; t += 1 }
+                            part[j] = sum * scale
+                        }
+                    }
+                } else {
+                    for o in 0..outer {
+                        let base = o * red_count
+                        let vacc = std.simd.f32x8.splat(0.0f32)
+                        let j: u64 = 0
+                        while j + 8 <= red_count {
+                            vacc = std.simd.f32x8.add(vacc, std.simd.f32x8.load_slice(xf, base + j))
+                            j += 8
+                        }
+                        let sum = std.simd.f32x8.reduce_add(vacc)
+                        while j < red_count { sum += xf[base + j]; j += 1 }
+                        of[o] = sum * scale
+                    }
+                }
+            } else if threads > 1 && outer >= 4 && total >= 65536 {
+                let wk = std.num.min(threads, std.tasks.Tasks.width())
+                let rp = std.num.max(1u64, (outer + wk - 1) / wk)
+                std.tasks.par_for_chunks_mut(mut out, rp * inner) { idx, mut part =>
+                    let o0 = idx * rp
+                    let cnt = part.len() / inner
+                    for d_o in 0..cnt {
+                        reduce_inner_row(x.f, (o0 + d_o) * red_count * inner, red_count, inner, scale, mut part, d_o * inner)
+                    }
+                }
+            } else {
+                for o in 0..outer {
+                    reduce_inner_row(xf, o * red_count * inner, red_count, inner, scale, mut of, o * inner)
+                }
+            }
+            return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+        }
+        // General non-contiguous fallback
+        for k in 0..total {
+            let rem = k
+            let oi: u64 = 0
+            for d in 0..rank {
+                let c = rem / x_st[d]
+                rem = rem - c * x_st[d]
+                if !axes_mask[d] { oi += c * o_st[d] }
+            }
+            out[oi] += x.f[k]
+        }
+        if is_mean && red_count > 0 {
+            let inv = 1.0f32 / red_count.to_f32()
+            for j in 0..out_n { out[j] *= inv }
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+    let out = Vec.filled(out_n, 0i64)
+    for k in 0..total {
+        let rem = k
+        let oi: u64 = 0
+        for d in 0..rank {
+            let c = rem / x_st[d]
+            rem = rem - c * x_st[d]
+            if !axes_mask[d] { oi += c * o_st[d] }
+        }
+        out[oi] += x.i[k]
+    }
+    if is_mean && red_count > 0 {
+        for j in 0..out_n { out[j] /= red_count.to_i64() }
+    }
+    Tensor { dtype: .Int64, dims: out_dims, f: [], i: out }
+}
+
+@overflow(wrap)
+priv fn argmax_row(xf: [f32], base: u64, dim: u64, inner: u64) -> i64 {
+    let best_i: i64 = 0
+    let best_v = xf[base]
+    if inner == 1 {
+        let j: u64 = 0
+        while j + 8 <= dim {
+            let v = std.simd.f32x8.load_slice(xf, base + j)
+            let m = std.simd.f32x8.reduce_max(v)
+            if m > best_v {
+                let lanes = std.simd.f32x8.to_array(v)
+                let lane: u64 = 0
+                while lane < 8 {
+                    if lanes[lane] == m {
+                        best_v = m
+                        best_i = (j + lane).to_i64()
+                        break
+                    }
+                    lane += 1
+                }
+            }
+            j += 8
+        }
+        while j < dim {
+            let v = xf[base + j]
+            if v > best_v {
+                best_v = v
+                best_i = j.to_i64()
+            }
+            j += 1
+        }
+        return best_i
+    }
+    for j in 1..dim {
+        let v = xf[base + j * inner]
+        if v > best_v {
+            best_v = v
+            best_i = j.to_i64()
+        }
+    }
+    best_i
+}
+
+// ArgMax over classes stored as [C, T]. Scanning one class row at a time keeps
+// the loads contiguous; ties keep the lower class, matching ArgMax.
+@overflow(wrap)
+priv fn argmax_bct_batch(xf: [f32], base: u64, classes: u64, tlen: u64, pad: f32, mut out: [i64]) {
+    let best_v = Vec.filled(tlen, 0.0f32)
+    let best_i = Vec.filled(tlen, 0i64)
+    copy_f32(xf, base, mut best_v, 0, tlen)
+    for c in 1..classes {
+        let src = base + c * tlen
+        let t: u64 = 0
+        while t + 8 <= tlen {
+            let v0 = xf[src + t]
+            let v1 = xf[src + t + 1]
+            let v2 = xf[src + t + 2]
+            let v3 = xf[src + t + 3]
+            let v4 = xf[src + t + 4]
+            let v5 = xf[src + t + 5]
+            let v6 = xf[src + t + 6]
+            let v7 = xf[src + t + 7]
+            if v0 > best_v[t] { best_v[t] = v0; best_i[t] = c.to_i64() }
+            if v1 > best_v[t + 1] { best_v[t + 1] = v1; best_i[t + 1] = c.to_i64() }
+            if v2 > best_v[t + 2] { best_v[t + 2] = v2; best_i[t + 2] = c.to_i64() }
+            if v3 > best_v[t + 3] { best_v[t + 3] = v3; best_i[t + 3] = c.to_i64() }
+            if v4 > best_v[t + 4] { best_v[t + 4] = v4; best_i[t + 4] = c.to_i64() }
+            if v5 > best_v[t + 5] { best_v[t + 5] = v5; best_i[t + 5] = c.to_i64() }
+            if v6 > best_v[t + 6] { best_v[t + 6] = v6; best_i[t + 6] = c.to_i64() }
+            if v7 > best_v[t + 7] { best_v[t + 7] = v7; best_i[t + 7] = c.to_i64() }
+            t += 8
+        }
+        while t < tlen {
+            let v = xf[src + t]
+            if v > best_v[t] {
+                best_v[t] = v
+                best_i[t] = c.to_i64()
+            }
+            t += 1
+        }
+    }
+    for t in 0..tlen {
+        out[t] = if pad > best_v[t] { classes.to_i64() } else { best_i[t] }
+    }
+}
+
+priv fn op_argmax(n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    if get_i(n, "from_bct", 0) != 0 {
+        if x.dims.len() != 3 { fail err("from_bct argmax expects rank-3 input") }
+        let batch = x.dims[0]
+        let classes = x.dims[1]
+        let tlen = x.dims[2]
+        let pad = get_f(n, "pad_logit", -10000.0f32)
+        let rows = batch * tlen
+        let out = Vec.filled(rows, 0i64)
+        if threads > 1 && batch >= 4 && rows * classes >= 65536 {
+            std.tasks.par_for_chunks_mut(mut out, tlen) { idx, mut part =>
+                argmax_bct_batch(x.f, idx * classes * tlen, classes, tlen, pad, mut part)
+            }
+        } else {
+            for b in 0..batch {
+                argmax_bct_batch(x.f, b * classes * tlen, classes, tlen, pad, mut out.items.slice_mut(b * tlen, (b + 1) * tlen))
+            }
+        }
+        return Tensor { dtype: .Int64, dims: [batch, tlen], f: [], i: out }
+    }
+    let ax = norm_axis(get_i(n, "axis", 0), x.dims.len())?
+    let keepdims = get_i(n, "keepdims", 1) != 0
+    let outer: u64 = 1
+    for d in 0..ax { outer *= x.dims[d] }
+    let dim = x.dims[ax]
+    let inner: u64 = 1
+    for d in (ax + 1)..x.dims.len() { inner *= x.dims[d] }
+    let out_dims: Vec<u64> = []
+    for d in 0..x.dims.len() {
+        if d == ax {
+            if keepdims { out_dims.push(1u64) }
+        } else {
+            out_dims.push(x.dims[d])
+        }
+    }
+    let out = Vec.filled(outer * inner, 0i64)
+    if inner == 1 && threads > 1 && outer >= 4 && outer * dim >= 65536 {
+        let wk = std.num.min(threads, std.tasks.Tasks.width())
+        let rp = std.num.max(1u64, (outer + wk - 1) / wk)
+        std.tasks.par_for_chunks_mut(mut out, rp) { idx, mut part =>
+            let r0 = idx * rp
+            for j in 0..part.len() {
+                part[j] = argmax_row(x.f, (r0 + j) * dim, dim, 1)
+            }
+        }
+    } else {
+        for r in 0..outer {
+            for k in 0..inner {
+                out[r * inner + k] = argmax_row(x.f, r * dim * inner + k, dim, inner)
+            }
+        }
+    }
+    Tensor { dtype: .Int64, dims: out_dims, f: [], i: out }
+}
+
+// Cache-tiled transpose of a [rows, cols] plane into [cols, rows].
+@overflow(wrap)
+priv fn transpose_2d(src: [f32], sb: u64, rows: u64, cols: u64, mut dst: [f32], db: u64) {
+    let r0: u64 = 0
+    while r0 < rows {
+        let r1 = std.num.min(r0 + 8, rows)
+        let c0: u64 = 0
+        while c0 < cols {
+            let c1 = std.num.min(c0 + 8, cols)
+            for r in r0..r1 {
+                let src_row = sb + r * cols
+                for c in c0..c1 {
+                    dst[db + c * rows + r] = src[src_row + c]
+                }
+            }
+            c0 += 8
+        }
+        r0 += 8
+    }
+}
+
+priv fn op_transpose(n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64, mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let rank = x.dims.len()
+    let perm_a = get_ints(n, "perm")
+    let perm: Vec<u64> = []
+    if perm_a.is_empty() {
+        for d in 0..rank { perm.push(rank - 1 - d) }
+    } else {
+        for p in perm_a { perm.push(p.to_u64()) }
+    }
+    let out_dims: Vec<u64> = []
+    for p in perm { out_dims.push(x.dims[p]) }
+    let total = x.len()
+    let in_st = strides_of(x.dims)
+    let out_st = strides_of(out_dims)
+    let mapped_st = Vec.with_capacity<u64>(rank)
+    for p in perm { mapped_st.push(in_st[p]) }
+
+    if x.dtype is .Float32 {
+        let out = take_f32(mut spare, total)
+        if rank == 3 && perm[0] == 0 && perm[1] == 2 && perm[2] == 1 {
+            let d0 = x.dims[0]
+            let d1 = x.dims[1]
+            let d2 = x.dims[2]
+            let block = d1 * d2
+            if threads > 1 && d0 >= 4 && total >= 65536 {
+                let wk = std.num.min(threads, std.tasks.Tasks.width())
+                let bp = std.num.max(1u64, (d0 + wk - 1) / wk)
+                std.tasks.par_for_chunks_mut(mut out, bp * block) { idx, mut part =>
+                    let i0_0 = idx * bp
+                    let cnt = part.len() / block
+                    for di in 0..cnt {
+                        transpose_2d(x.f, (i0_0 + di) * block, d1, d2, mut part, di * block)
+                    }
+                }
+            } else {
+                for i0 in 0..d0 {
+                    transpose_2d(x.f, i0 * block, d1, d2, mut out, i0 * block)
+                }
+            }
+        } else if rank == 4 && perm[0] == 0 && perm[1] == 2 && perm[2] == 1 && perm[3] == 3 {
+            let d0 = x.dims[0]
+            let d1 = x.dims[1]
+            let d2 = x.dims[2]
+            let d3 = x.dims[3]
+            let block = d1 * d2 * d3
+            if threads > 1 && d0 >= 4 && total >= 65536 {
+                let wk = std.num.min(threads, std.tasks.Tasks.width())
+                let bp = std.num.max(1u64, (d0 + wk - 1) / wk)
+                std.tasks.par_for_chunks_mut(mut out, bp * block) { idx, mut part =>
+                    let i0_0 = idx * bp
+                    let cnt = part.len() / block
+                    for di in 0..cnt {
+                        let base = (i0_0 + di) * block
+                        for i1 in 0..d1 {
+                            for i2 in 0..d2 {
+                                let sb = base + (i1 * d2 + i2) * d3
+                                let db = di * block + (i2 * d1 + i1) * d3
+                                copy_f32(x.f, sb, mut part, db, d3)
+                            }
+                        }
+                    }
+                }
+            } else {
+                for i0 in 0..d0 {
+                    for i1 in 0..d1 {
+                        for i2 in 0..d2 {
+                            let sb = ((i0 * d1 + i1) * d2 + i2) * d3
+                            let db = ((i0 * d2 + i2) * d1 + i1) * d3
+                            copy_f32(x.f, sb, mut out, db, d3)
+                        }
+                    }
+                }
+            }
+        } else if rank == 4 && perm[0] == 0 && perm[1] == 1 && perm[2] == 3 && perm[3] == 2 {
+            let planes = x.dims[0] * x.dims[1]
+            let d2 = x.dims[2]
+            let d3 = x.dims[3]
+            let block = d2 * d3
+            if threads > 1 && planes >= 4 && total >= 65536 {
+                let wk = std.num.min(threads, std.tasks.Tasks.width())
+                let bp = std.num.max(1u64, (planes + wk - 1) / wk)
+                std.tasks.par_for_chunks_mut(mut out, bp * block) { idx, mut part =>
+                    let i0_0 = idx * bp
+                    let cnt = part.len() / block
+                    for di in 0..cnt {
+                        transpose_2d(x.f, (i0_0 + di) * block, d2, d3, mut part, di * block)
+                    }
+                }
+            } else {
+                for i0 in 0..planes {
+                    transpose_2d(x.f, i0 * block, d2, d3, mut out, i0 * block)
+                }
+            }
+        } else if rank >= 1 && total > 0 {
+            // General odometer transpose: zero divisions, tight inner loop over last dim!
+            let last = out_dims[rank - 1]
+            let in_step = mapped_st[rank - 1]
+            let outer = total / last
+            let coords = Vec.filled(rank, 0u64)
+            let si_base: u64 = 0
+            let xf = x.f.view_of()
+            let of = out.items.slice_mut(0, total)
+            for row in 0..outer {
+                let ob = row * last
+                if in_step == 1 {
+                    let j: u64 = 0
+                    while j + 8 <= last {
+                        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(xf, si_base + j), mut of, ob + j)
+                        j += 8
+                    }
+                    while j < last { of[ob + j] = xf[si_base + j]; j += 1 }
+                } else {
+                    let si = si_base
+                    for j in 0..last {
+                        of[ob + j] = xf[si]
+                        si += in_step
+                    }
+                }
+                if rank >= 2 {
+                    let d = rank - 2
+                    while true {
+                        coords[d] += 1
+                        si_base += mapped_st[d]
+                        if coords[d] < out_dims[d] { break }
+                        si_base -= coords[d] * mapped_st[d]
+                        coords[d] = 0
+                        if d == 0 { break }
+                        d -= 1
+                    }
+                }
+            }
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+    let out = Vec.filled(total, 0i64)
+    for k in 0..total {
+        let rem = k
+        let si: u64 = 0
+        for d in 0..rank {
+            let c = rem / out_st[d]
+            rem = rem - c * out_st[d]
+            si += c * mapped_st[d]
+        }
+        out[k] = x.i[si]
+    }
+    Tensor { dtype: x.dtype, dims: out_dims, f: [], i: out }
+}
+
+priv fn op_reshape(n: OpNode, consts: [Tensor], mut slots: [Tensor], free: [u64]) -> Tensor fails { Error } {
+    let sh_i = get_in(consts, slots, n.inputs[1])?.i.clone()
+    let x = take_in(consts, mut slots, n.inputs[0], free)?
+    let total = x.len()
+    let out_dims: Vec<u64> = []
+    let neg_idx: i64 = -1
+    let known: u64 = 1
+    for k in 0..sh_i.len() {
+        let v = sh_i[k]
+        if v == -1 {
+            neg_idx = k.to_i64()
+            out_dims.push(1u64)
+        } else if v == 0 {
+            let d = if k < x.dims.len() { x.dims[k] } else { 0u64 }
+            out_dims.push(d)
+            known *= d
+        } else {
+            let d = v.to_u64()
+            out_dims.push(d)
+            known *= d
+        }
+    }
+    if neg_idx >= 0 {
+        out_dims[neg_idx.to_u64()] = if known > 0 { total / known } else { 0u64 }
+    }
+    Tensor { dtype: x.dtype, dims: out_dims, f: x.f, i: x.i, was_f16: x.was_f16 }
+}
+
+priv fn op_gather(n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64, mut spare: Vec<Vec<f32>>) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let idx = get_in(consts, slots, n.inputs[1])?
+    let ax = norm_axis(get_i(n, "axis", 0), x.dims.len())?
+    let out_dims: Vec<u64> = []
+    for d in 0..ax { out_dims.push(x.dims[d]) }
+    for d in idx.dims { out_dims.push(d) }
+    for d in (ax + 1)..x.dims.len() { out_dims.push(x.dims[d]) }
+
+    let outer: u64 = 1
+    for d in 0..ax { outer *= x.dims[d] }
+    let axis_len = x.dims[ax]
+    let inner: u64 = 1
+    for d in (ax + 1)..x.dims.len() { inner *= x.dims[d] }
+    let n_idx = idx.i.len()
+    let from_bct = get_i(n, "from_bct", 0) != 0
+    let total = if from_bct && x.dims.len() == 3 { x.dims[0] * x.dims[2] * n_idx } else { outer * n_idx * inner }
+
+    if x.dtype is .Float32 {
+        let out = take_f32(mut spare, total)
+        // Classifier path: source is [B, C, T], output is [B, T, n_idx] with a pad tail.
+        if from_bct {
+            if x.dims.len() != 3 { fail err("from_bct gather expects rank-3 input") }
+            let batch = x.dims[0]
+            let classes = x.dims[1]
+            let tlen = x.dims[2]
+            if n_idx < classes { fail err("from_bct gather index shorter than class count") }
+            let pad_logit = get_f(n, "pad_logit", -10000.0f32)
+            let rows = batch * tlen
+            if threads > 1 && rows >= 4 && rows * n_idx >= 65536 {
+                let wk = std.num.min(threads, std.tasks.Tasks.width())
+                let rp = std.num.max(1u64, (rows + wk - 1) / wk)
+                std.tasks.par_for_chunks_mut(mut out, rp * n_idx) { idx, mut part =>
+                    let r0 = idx * rp
+                    let cnt = part.len() / n_idx
+                    for dr in 0..cnt {
+                        let row = r0 + dr
+                        let b = row / tlen
+                        let t = row % tlen
+                        let src = (b * classes) * tlen + t
+                        let dst = dr * n_idx
+                        for c in 0..classes {
+                            part[dst + c] = x.f[src + c * tlen]
+                        }
+                        let pv = std.simd.f32x8.splat(pad_logit)
+                        let p: u64 = 0
+                        let pad_n = n_idx - classes
+                        while p + 8 <= pad_n {
+                            std.simd.f32x8.store_slice(pv, mut part, dst + classes + p)
+                            p += 8
+                        }
+                        while p < pad_n {
+                            part[dst + classes + p] = pad_logit
+                            p += 1
+                        }
+                    }
+                }
+            } else {
+                for row in 0..rows {
+                    let b = row / tlen
+                    let t = row % tlen
+                    let src = (b * classes) * tlen + t
+                    let dst = row * n_idx
+                    for c in 0..classes {
+                        out[dst + c] = x.f[src + c * tlen]
+                    }
+                    let pv = std.simd.f32x8.splat(pad_logit)
+                    let p: u64 = 0
+                    let pad_n = n_idx - classes
+                    while p + 8 <= pad_n {
+                        std.simd.f32x8.store_slice(pv, mut out, dst + classes + p)
+                        p += 8
+                    }
+                    while p < pad_n {
+                        out[dst + classes + p] = pad_logit
+                        p += 1
+                    }
+                }
+            }
+            let od: Vec<u64> = [batch, tlen, n_idx]
+            return Tensor { dtype: .Float32, dims: od, f: out, i: [] }
+        }
+        // Last-axis gather with a scalar inner dim: one source value per index.
+        if inner == 1 {
+            let pad_tail = get_i(n, "pad_tail", 0) != 0
+            let pad_logit = get_f(n, "pad_logit", -10000.0f32)
+            // Recognizer vocab expansion: classes 0..axis_len-1 stay in order, then the pad class repeats.
+            let ident_pad = pad_tail && n_idx >= axis_len && idx.i.len() == n_idx
+            if ident_pad {
+                for j in 0..axis_len {
+                    if idx.i[j] != j.to_i64() { ident_pad = false }
+                }
+            }
+            if ident_pad {
+                for j in axis_len..n_idx {
+                    if idx.i[j] != axis_len.to_i64() { ident_pad = false }
+                }
+            }
+            if ident_pad {
+                let pad_n = n_idx - axis_len
+                if threads > 1 && outer >= 4 && total >= 65536 {
+                    let wk = std.num.min(threads, std.tasks.Tasks.width())
+                    let opb = std.num.max(1u64, (outer + wk - 1) / wk)
+                    std.tasks.par_for_chunks_mut(mut out, opb * n_idx) { pidx, mut part =>
+                        let o0 = pidx * opb
+                        let cnt = part.len() / n_idx
+                        let pv = std.simd.f32x8.splat(pad_logit)
+                        for d_o in 0..cnt {
+                            let sb = (o0 + d_o) * axis_len
+                            let db = d_o * n_idx
+                            copy_f32(x.f, sb, mut part, db, axis_len)
+                            let f0 = db + axis_len
+                            let t: u64 = 0
+                            while t + 8 <= pad_n {
+                                std.simd.f32x8.store_slice(pv, mut part, f0 + t)
+                                t += 8
+                            }
+                            while t < pad_n {
+                                part[f0 + t] = pad_logit
+                                t += 1
+                            }
+                        }
+                    }
+                } else {
+                    let pv = std.simd.f32x8.splat(pad_logit)
+                    for o in 0..outer {
+                        let sb = o * axis_len
+                        let db = o * n_idx
+                        copy_f32(x.f, sb, mut out, db, axis_len)
+                        let f0 = db + axis_len
+                        let t: u64 = 0
+                        while t + 8 <= pad_n {
+                            std.simd.f32x8.store_slice(pv, mut out, f0 + t)
+                            t += 8
+                        }
+                        while t < pad_n {
+                            out[f0 + t] = pad_logit
+                            t += 1
+                        }
+                    }
+                }
+                return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+            }
+            let take = Vec.with_capacity<i64>(n_idx)
+            for j in 0..n_idx {
+                let raw = idx.i[j]
+                let k = if raw < 0 { raw + axis_len.to_i64() } else { raw }
+                if pad_tail && k == axis_len.to_i64() { take.push(-1) } else { take.push(k) }
+            }
+            if threads > 1 && outer >= 4 && total >= 65536 {
+                let wk = std.num.min(threads, std.tasks.Tasks.width())
+                let opb = std.num.max(1u64, (outer + wk - 1) / wk)
+                std.tasks.par_for_chunks_mut(mut out, opb * n_idx) { pidx, mut part =>
+                    let o0 = pidx * opb
+                    let cnt = part.len() / n_idx
+                    for d_o in 0..cnt {
+                        let sb = (o0 + d_o) * axis_len
+                        let db = d_o * n_idx
+                        for j in 0..n_idx {
+                            let k = take[j]
+                            part[db + j] = if k < 0 { pad_logit } else { x.f[sb + k.to_u64()] }
+                        }
+                    }
+                }
+            } else {
+                for o in 0..outer {
+                    let sb = o * axis_len
+                    let db = o * n_idx
+                    for j in 0..n_idx {
+                        let k = take[j]
+                        out[db + j] = if k < 0 { pad_logit } else { x.f[sb + k.to_u64()] }
+                    }
+                }
+            }
+            return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+        }
+        if threads > 1 && outer >= 4 && total >= 65536 {
+            let wk = std.num.min(threads, std.tasks.Tasks.width())
+            let opb = std.num.max(1u64, (outer + wk - 1) / wk)
+            let chunk = n_idx * inner
+            std.tasks.par_for_chunks_mut(mut out, opb * chunk) { pidx, mut part =>
+                let o0 = pidx * opb
+                let cnt = part.len() / chunk
+                for d_o in 0..cnt {
+                    let o = o0 + d_o
+                    for j in 0..n_idx {
+                        let raw = idx.i[j]
+                        let k = (if raw < 0 { raw + axis_len.to_i64() } else { raw }).to_u64()
+                        let sb = (o * axis_len + k) * inner
+                        let db = (d_o * n_idx + j) * inner
+                        copy_f32(x.f, sb, mut part, db, inner)
+                    }
+                }
+            }
+        } else {
+            let of = out.items.slice_mut(0, total)
+            for o in 0..outer {
+                for j in 0..n_idx {
+                    let raw = idx.i[j]
+                    let k = (if raw < 0 { raw + axis_len.to_i64() } else { raw }).to_u64()
+                    let sb = (o * axis_len + k) * inner
+                    let db = (o * n_idx + j) * inner
+                    copy_f32(x.f, sb, mut of, db, inner)
+                }
+            }
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+    let out = Vec.filled(total, 0i64)
+    for o in 0..outer {
+        for j in 0..n_idx {
+            let raw = idx.i[j]
+            let k = (if raw < 0 { raw + axis_len.to_i64() } else { raw }).to_u64()
+            let sb = (o * axis_len + k) * inner
+            let db = (o * n_idx + j) * inner
+            for m in 0..inner { out[db + m] = x.i[sb + m] }
+        }
+    }
+    Tensor { dtype: x.dtype, dims: out_dims, f: [], i: out }
+}
+
+priv fn op_slice(n: OpNode, consts: [Tensor], slots: [Tensor], mut spare: Vec<Vec<f32>>) -> Tensor fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let starts_t = get_in(consts, slots, n.inputs[1])?
+    let ends_t = get_in(consts, slots, n.inputs[2])?
+    let rank = x.dims.len()
+    let starts = Vec.filled(rank, 0i64)
+    let ends = Vec.with_capacity<i64>(rank)
+    for d in x.dims { ends.push(d.to_i64()) }
+    let steps = Vec.filled(rank, 1i64)
+
+    let m = starts_t.i.len()
+    for j in 0..m {
+        let ax = if has_in(n, 3) {
+            norm_axis(get_in(consts, slots, n.inputs[3])?.i[j], rank)?
+        } else { j }
+        let stp = if has_in(n, 4) { get_in(consts, slots, n.inputs[4])?.i[j] } else { 1i64 }
+        let dim = x.dims[ax].to_i64()
+        let s = starts_t.i[j]
+        let e = ends_t.i[j]
+        if s < 0 { s += dim }
+        if e < 0 { e += dim }
+        if stp > 0 {
+            s = std.num.clamp(s, 0, dim)
+            e = std.num.clamp(e, 0, dim)
+        } else {
+            s = std.num.clamp(s, -1, dim - 1)
+            e = std.num.clamp(e, -1, dim - 1)
+        }
+        starts[ax] = s
+        ends[ax] = e
+        steps[ax] = stp
+    }
+
+    let out_dims = Vec.with_capacity<u64>(rank)
+    for d in 0..rank {
+        let s = starts[d]
+        let e = ends[d]
+        let stp = steps[d]
+        let len: i64 = if stp > 0 {
+            if e <= s { 0 } else { (e - s + stp - 1) / stp }
+        } else {
+            let ns = -stp
+            if s <= e { 0 } else { (s - e + ns - 1) / ns }
+        }
+        out_dims.push(len.to_u64())
+    }
+    let total = numel(out_dims)
+    let in_st = strides_of(x.dims)
+    let out_st = strides_of(out_dims)
+
+    if x.dtype is .Float32 {
+        let out = take_f32(mut spare, total)
+        if total == 0 { return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] } }
+        let last = out_dims[rank - 1]
+        let outer = total / last
+        let last_start = starts[rank - 1]
+        let last_step = steps[rank - 1]
+        let coords = Vec.filled(rank, 0u64)
+        let si_base: u64 = 0
+        for d in 0..(rank - 1) { si_base += starts[d].to_u64() * in_st[d] }
+        let xf = x.f.view_of()
+        let of = out.items.slice_mut(0, total)
+        for row in 0..outer {
+            let ob = row * last
+            if last_step == 1 {
+                let sb = si_base + last_start.to_u64()
+                let j: u64 = 0
+                while j + 8 <= last {
+                    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(xf, sb + j), mut of, ob + j)
+                    j += 8
+                }
+                while j < last { of[ob + j] = xf[sb + j]; j += 1 }
+            } else {
+                for j in 0..last {
+                    let sc = (last_start + j.to_i64() * last_step).to_u64()
+                    of[ob + j] = xf[si_base + sc]
+                }
+            }
+            if rank >= 2 {
+                let d = rank - 2
+                while true {
+                    coords[d] += 1
+                    let sc_new = (starts[d] + coords[d].to_i64() * steps[d]).to_u64()
+                    if coords[d] < out_dims[d] {
+                        let sc_old = (starts[d] + (coords[d].to_i64() - 1) * steps[d]).to_u64()
+                        si_base = si_base - sc_old * in_st[d] + sc_new * in_st[d]
+                        break
+                    }
+                    let sc_old = (starts[d] + (coords[d].to_i64() - 1) * steps[d]).to_u64()
+                    si_base = si_base - sc_old * in_st[d] + starts[d].to_u64() * in_st[d]
+                    coords[d] = 0
+                    if d == 0 { break }
+                    d -= 1
+                }
+            }
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+    let out = Vec.filled(total, 0i64)
+    for k in 0..total {
+        let rem = k
+        let si: u64 = 0
+        for d in 0..rank {
+            let c = rem / out_st[d]
+            rem = rem - c * out_st[d]
+            let sc = (starts[d] + c.to_i64() * steps[d]).to_u64()
+            si += sc * in_st[d]
+        }
+        out[k] = x.i[si]
+    }
+    Tensor { dtype: x.dtype, dims: out_dims, f: [], i: out }
+}
+
+priv fn op_concat(n: OpNode, consts: [Tensor], slots: [Tensor], threads: u64) -> Tensor needs { std.tasks.Tasks } fails { Error } {
+    let first = get_in(consts, slots, n.inputs[0])?
+    let rank = first.dims.len()
+    let ax = norm_axis(get_i(n, "axis", 0), rank)?
+    let out_dims = first.dims.clone()
+    let sum_ax: u64 = 0
+    for idx in n.inputs {
+        let t = get_in(consts, slots, idx)?
+        sum_ax += t.dims[ax]
+    }
+    out_dims[ax] = sum_ax
+    let outer: u64 = 1
+    for d in 0..ax { outer *= out_dims[d] }
+    let inner: u64 = 1
+    for d in (ax + 1)..rank { inner *= out_dims[d] }
+    let total = numel(out_dims)
+
+    if first.dtype is .Float32 {
+        let out = Vec.filled(total, 0.0f32)
+        let row = sum_ax * inner
+        if threads > 1 && outer >= 4 && total >= 65536 && row > 0 {
+            let wk = std.num.min(threads, std.tasks.Tasks.width())
+            let rp = std.num.max(1u64, (outer + wk - 1) / wk)
+            std.tasks.par_for_chunks_mut(mut out, rp * row) { pidx, mut part =>
+                let o0 = pidx * rp
+                let cnt = part.len() / row
+                for d_o in 0..cnt {
+                    let o = o0 + d_o
+                    let dst0 = d_o * row
+                    let dst = dst0
+                    for idx in n.inputs {
+                        if idx == -1 { continue }
+                        let t = tensor_ref(consts, slots, idx)
+                        let chunk = t.dims[ax] * inner
+                        copy_f32(t.f, o * chunk, mut part, dst, chunk)
+                        dst += chunk
+                    }
+                }
+            }
+        } else {
+            let of = out.items.slice_mut(0, total)
+            for o in 0..outer {
+                let dst = o * row
+                for idx in n.inputs {
+                    let t = get_in(consts, slots, idx)?
+                    let chunk = t.dims[ax] * inner
+                    copy_f32(t.f, o * chunk, mut of, dst, chunk)
+                    dst += chunk
+                }
+            }
+        }
+        return Tensor { dtype: .Float32, dims: out_dims, f: out, i: [] }
+    }
+    let out = Vec.filled(total, 0i64)
+    for o in 0..outer {
+        let dst = o * sum_ax * inner
+        for idx in n.inputs {
+            let t = get_in(consts, slots, idx)?
+            let chunk = t.dims[ax] * inner
+            let src = o * chunk
+            for k in 0..chunk { out[dst + k] = t.i[src + k] }
+            dst += chunk
+        }
+    }
+    Tensor { dtype: first.dtype, dims: out_dims, f: [], i: out }
+}
+
+priv fn op_split(n: OpNode, consts: [Tensor], slots: [Tensor], mut spare: Vec<Vec<f32>>) -> Vec<Tensor> fails { Error } {
+    let x = get_in(consts, slots, n.inputs[0])?
+    let rank = x.dims.len()
+    let ax = norm_axis(get_i(n, "axis", 0), rank)?
+    let n_out = n.outputs.len()
+    let sizes: Vec<u64> = []
+    if has_in(n, 1) {
+        let sp = get_in(consts, slots, n.inputs[1])?
+        for v in sp.i { sizes.push(v.to_u64()) }
+    } else {
+        let dim = x.dims[ax]
+        let base = dim / n_out
+        let rem = dim % n_out
+        for k in 0..n_out { sizes.push(base + (if k < rem { 1u64 } else { 0u64 })) }
+    }
+    let outer: u64 = 1
+    for d in 0..ax { outer *= x.dims[d] }
+    let inner: u64 = 1
+    for d in (ax + 1)..rank { inner *= x.dims[d] }
+    let dim_ax = x.dims[ax]
+    let res: Vec<Tensor> = []
+    let ax_off: u64 = 0
+    for k in 0..n_out {
+        let sz = sizes[k]
+        let od = x.dims.clone()
+        od[ax] = sz
+        let chunk = sz * inner
+        if x.dtype is .Float32 {
+            let out = take_f32(mut spare, outer * chunk)
+            for o in 0..outer {
+                let sb = (o * dim_ax + ax_off) * inner
+                let db = o * chunk
+                copy_f32(x.f, sb, mut out, db, chunk)
+            }
+            res.push(Tensor { dtype: .Float32, dims: od, f: out, i: [] })
+        } else {
+            let out = Vec.filled(outer * chunk, 0i64)
+            for o in 0..outer {
+                let sb = (o * dim_ax + ax_off) * inner
+                let db = o * chunk
+                for j in 0..chunk { out[db + j] = x.i[sb + j] }
+            }
+            res.push(Tensor { dtype: x.dtype, dims: od, f: [], i: out })
+        }
+        ax_off += sz
+    }
+    res
+}
+
+pub fn eval_node(n: OpNode, consts: [Tensor], mut slots: [Tensor], threads: u64, free: [u64], mut spare: Vec<Vec<f32>>) -> Vec<Tensor> needs { std.tasks.Tasks } fails { Error } {
+    let op = n.op
+    if op == "Conv" { return [maybe_mask(op_conv(n, consts, slots, threads, mut spare)?, n, consts, slots, threads)?] }
+    if op == "MatMul" { return [op_matmul(n, consts, slots, threads, mut spare)?] }
+    if op == "Gemm" { return [op_gemm(n, consts, slots)?] }
+    if op == "LayerNormalization" { return [op_layernorm(n, consts, slots)?] }
+    if op == "BatchNormalization" { return [op_batchnorm(n, consts, slots)?] }
+    if op == "Softmax" { return [op_softmax(n, consts, slots, threads)?] }
+    if op == "AttnSoftmax" { return [op_attn_softmax(n, consts, slots, threads, mut spare)?] }
+    if op == "AttnPool" { return [op_attn_pool(n, consts, slots, threads, mut spare)?] }
+    if op == "DequantizeLinear" { return [op_dequantize(n, consts, slots)?] }
+    if op == "Cast" {
+        let to = get_i(n, "to", PROTO_FLOAT)
+        let x0 = get_in(consts, slots, n.inputs[0])?
+        if (to == PROTO_FLOAT || to == PROTO_DOUBLE) && x0.dtype is .Float32 {
+            return [take_in(consts, mut slots, n.inputs[0], free)?]
+        }
+        if to != PROTO_FLOAT && to != PROTO_DOUBLE && to != PROTO_FLOAT16 && to != PROTO_BOOL && !(x0.dtype is .Float32) {
+            return [take_in(consts, mut slots, n.inputs[0], free)?]
+        }
+        return [op_cast(n, consts, slots)?]
+    }
+    if op == "MaxPool" { return [op_pool2d(n, consts, slots, true)?] }
+    if op == "AveragePool" { return [op_pool2d(n, consts, slots, false)?] }
+    if op == "Resize" { return [op_resize(n, consts, slots)?] }
+    if op == "DepthToSpace" { return [op_depth_to_space(n, consts, slots)?] }
+    if op == "ReduceMean" { return [op_reduce(n, consts, slots, true, threads)?] }
+    if op == "ReduceSum" { return [op_reduce(n, consts, slots, false, threads)?] }
+    if op == "ArgMax" { return [op_argmax(n, consts, slots, threads)?] }
+    if op == "Transpose" { return [op_transpose(n, consts, slots, threads, mut spare)?] }
+    if op == "Reshape" { return [op_reshape(n, consts, mut slots, free)?] }
+    if op == "Gather" { return [op_gather(n, consts, slots, threads, mut spare)?] }
+    if op == "Slice" { return [op_slice(n, consts, slots, mut spare)?] }
+    if op == "Concat" { return [op_concat(n, consts, slots, threads)?] }
+    if op == "Split" { return op_split(n, consts, slots, mut spare)? }
+
+    if op == "Constant" {
+        if n.attr_tensor is .Some(t) { return [t.clone_tensor()] }
+        fail err("Constant without tensor value")
+    }
+    if op == "ConstantOfShape" {
+        let sh = get_in(consts, slots, n.inputs[0])?
+        let dims: Vec<u64> = []
+        for v in sh.i { dims.push(v.to_u64()) }
+        let total = numel(dims)
+        if n.attr_tensor is .Some(vt) {
+            if vt.dtype is .Float32 {
+                let fill = if vt.f.len() > 0 { vt.f[0] } else { 0.0f32 }
+                return [Tensor { dtype: .Float32, dims, f: Vec.filled(total, fill), i: [] }]
+            }
+            let fill = if vt.i.len() > 0 { vt.i[0] } else { 0i64 }
+            return [Tensor { dtype: vt.dtype, dims, f: [], i: Vec.filled(total, fill) }]
+        }
+        return [Tensor { dtype: .Float32, dims, f: Vec.filled(total, 0.0f32), i: [] }]
+    }
+    if op == "Shape" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let out: Vec<i64> = []
+        for d in x.dims { out.push(d.to_i64()) }
+        return [Tensor { dtype: .Int64, dims: [out.len()], f: [], i: out }]
+    }
+    if op == "Flatten" {
+        let x = take_in(consts, mut slots, n.inputs[0], free)?
+        let ax = norm_axis_inclusive(get_i(n, "axis", 1), x.dims.len())?
+        let d0: u64 = 1
+        for d in 0..ax { d0 *= x.dims[d] }
+        let d1: u64 = 1
+        for d in ax..x.dims.len() { d1 *= x.dims[d] }
+        return [Tensor { dtype: x.dtype, dims: [d0, d1], f: x.f, i: x.i, was_f16: x.was_f16 }]
+    }
+    if op == "Squeeze" {
+        let rank = get_in(consts, slots, n.inputs[0])?.dims.len()
+        let drop = Vec.filled(rank, false)
+        if has_in(n, 1) {
+            let ax = get_in(consts, slots, n.inputs[1])?
+            for a in ax.i { drop[norm_axis(a, rank)?] = true }
+        } else {
+            let ax = get_ints(n, "axes")
+            if ax.is_empty() {
+                let xd = get_in(consts, slots, n.inputs[0])?.dims
+                for d in 0..rank { if xd[d] == 1 { drop[d] = true } }
+            } else {
+                for a in ax { drop[norm_axis(a, rank)?] = true }
+            }
+        }
+        let x = take_in(consts, mut slots, n.inputs[0], free)?
+        let od: Vec<u64> = []
+        for d in 0..rank { if !drop[d] { od.push(x.dims[d]) } }
+        return [Tensor { dtype: x.dtype, dims: od, f: x.f, i: x.i, was_f16: x.was_f16 }]
+    }
+    if op == "Unsqueeze" {
+        let ax_list: Vec<i64> = if has_in(n, 1) { get_in(consts, slots, n.inputs[1])?.i.clone() } else { get_ints(n, "axes") }
+        let x = take_in(consts, mut slots, n.inputs[0], free)?
+        let new_rank = x.dims.len() + ax_list.len()
+        let inserted = Vec.filled(new_rank, false)
+        for a in ax_list {
+            let na = norm_axis(a, new_rank)?
+            inserted[na] = true
+        }
+        let od: Vec<u64> = []
+        let src: u64 = 0
+        for d in 0..new_rank {
+            if inserted[d] { od.push(1u64) }
+            else { od.push(x.dims[src]); src += 1 }
+        }
+        return [Tensor { dtype: x.dtype, dims: od, f: x.f, i: x.i, was_f16: x.was_f16 }]
+    }
+    if op == "Range" {
+        let st = get_in(consts, slots, n.inputs[0])?
+        let lim = get_in(consts, slots, n.inputs[1])?
+        let dl = get_in(consts, slots, n.inputs[2])?
+        if st.dtype is .Float32 {
+            let s = st.f[0]
+            let l = lim.f[0]
+            let d = dl.f[0]
+            let out: Vec<f32> = []
+            let cur = s
+            while (d > 0.0f32 && cur < l) || (d < 0.0f32 && cur > l) {
+                out.push(cur)
+                cur += d
+            }
+            return [Tensor { dtype: .Float32, dims: [out.len()], f: out, i: [] }]
+        }
+        let s = st.i[0]
+        let l = lim.i[0]
+        let d = dl.i[0]
+        let out: Vec<i64> = []
+        let cur = s
+        while (d > 0 && cur < l) || (d < 0 && cur > l) {
+            out.push(cur)
+            cur += d
+        }
+        return [Tensor { dtype: .Int64, dims: [out.len()], f: [], i: out }]
+    }
+
+    // Binary arithmetic & comparisons
+    if op == "Add" { return [bin_f32_node(n, consts, mut slots, free, 0u8, threads, mut spare)?] }
+    if op == "Sub" { return [bin_f32_node(n, consts, mut slots, free, 1u8, threads, mut spare)?] }
+    if op == "Mul" { return [bin_f32_node(n, consts, mut slots, free, 2u8, threads, mut spare)?] }
+    if op == "Div" { return [bin_f32_node(n, consts, mut slots, free, 3u8, threads, mut spare)?] }
+    if op == "Pow" { return [bin_f32_node(n, consts, mut slots, free, 4u8, threads, mut spare)?] }
+    if op == "Min" { return [bin_f32_node(n, consts, mut slots, free, 5u8, threads, mut spare)?] }
+    if op == "Max" { return [bin_f32_node(n, consts, mut slots, free, 6u8, threads, mut spare)?] }
+    if op == "Mod" {
+        let a = get_in(consts, slots, n.inputs[0])?; let b = get_in(consts, slots, n.inputs[1])?
+        return [bin_i64(a, b, 4u8)?]
+    }
+    if op == "And" {
+        let a = get_in(consts, slots, n.inputs[0])?; let b = get_in(consts, slots, n.inputs[1])?
+        return [bin_i64(a, b, 7u8)?]
+    }
+    if op == "Xor" {
+        let a = get_in(consts, slots, n.inputs[0])?; let b = get_in(consts, slots, n.inputs[1])?
+        return [bin_i64(a, b, 8u8)?]
+    }
+    if op == "Equal" { return [cmp_op(get_in(consts, slots, n.inputs[0])?, get_in(consts, slots, n.inputs[1])?, false)?] }
+    if op == "Less" { return [cmp_op(get_in(consts, slots, n.inputs[0])?, get_in(consts, slots, n.inputs[1])?, true)?] }
+
+    if op == "Where" {
+        let cond = get_in(consts, slots, n.inputs[0])?
+        let a = get_in(consts, slots, n.inputs[1])?
+        let b = get_in(consts, slots, n.inputs[2])?
+        let ab = broadcast_shape(a.dims, b.dims)?
+        let od = broadcast_shape(cond.dims, ab)?
+        let total = numel(od)
+        let ost = strides_of(od)
+        let sc = broadcast_strides(cond.dims, od)
+        let sa = broadcast_strides(a.dims, od)
+        let sb = broadcast_strides(b.dims, od)
+        if a.dtype is .Float32 {
+            let out = Vec.filled(total, 0.0f32)
+            for k in 0..total {
+                let c = cond.i[bcast_idx(k, od, ost, sc)] != 0
+                out[k] = if c { a.f[bcast_idx(k, od, ost, sa)] } else { b.f[bcast_idx(k, od, ost, sb)] }
+            }
+            return [Tensor { dtype: .Float32, dims: od, f: out, i: [] }]
+        }
+        let out = Vec.filled(total, 0i64)
+        for k in 0..total {
+            let c = cond.i[bcast_idx(k, od, ost, sc)] != 0
+            out[k] = if c { a.i[bcast_idx(k, od, ost, sa)] } else { b.i[bcast_idx(k, od, ost, sb)] }
+        }
+        return [Tensor { dtype: a.dtype, dims: od, f: [], i: out }]
+    }
+
+    // Unary & activations
+    if op == "Not" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let out = Vec.with_capacity<i64>(x.i.len())
+        for v in x.i { out.push(if v == 0 { 1 } else { 0 }) }
+        return [Tensor { dtype: .Bool, dims: x.dims.clone(), f: [], i: out }]
+    }
+    if op == "HardSwish" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let total = x.f.len()
+        let out = Vec.filled(total, 0.0f32)
+        let xf = x.f.view_of()
+        let of = out.items.slice_mut(0, total)
+        let i: u64 = 0
+        while i + 8 <= total {
+            std.simd.f32x8.store_slice(act_vec8(std.simd.f32x8.load_slice(xf, i), .HardSwish), mut of, i)
+            i += 8
+        }
+        while i < total { of[i] = act_scalar(xf[i], .HardSwish); i += 1 }
+        return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+    }
+    if op == "Relu" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let total = x.f.len()
+        let out = Vec.filled(total, 0.0f32)
+        let xf = x.f.view_of()
+        let of = out.items.slice_mut(0, total)
+        let i: u64 = 0
+        while i + 8 <= total {
+            std.simd.f32x8.store_slice(act_vec8(std.simd.f32x8.load_slice(xf, i), .Relu), mut of, i)
+            i += 8
+        }
+        while i < total { of[i] = act_scalar(xf[i], .Relu); i += 1 }
+        return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+    }
+    if op == "SiLU" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let total = x.f.len()
+        let out = Vec.filled(total, 0.0f32)
+        if threads > 1 && total >= 32768 {
+            let wk = std.num.min(threads, std.tasks.Tasks.width())
+            let cp = (((total + wk - 1) / wk + 7) / 8) * 8
+            std.tasks.par_for_chunks_mut(mut out, cp) { idx, mut part =>
+                let s0 = idx * cp
+                let cnt = part.len()
+            let i: u64 = 0
+            while i + 16 <= cnt {
+                let v0 = std.simd.f32x8.load_slice(x.f, s0 + i)
+                let v1 = std.simd.f32x8.load_slice(x.f, s0 + i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v0, sigmoid_vec8(v0)), mut part, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v1, sigmoid_vec8(v1)), mut part, i + 8)
+                i += 16
+            }
+            while i + 8 <= cnt {
+                let v = std.simd.f32x8.load_slice(x.f, s0 + i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, sigmoid_vec8(v)), mut part, i)
+                i += 8
+            }
+                while i < cnt {
+                    let v = x.f[s0 + i]
+                    part[i] = v / (1.0f32 + std.f32.exp(-v))
+                    i += 1
+                }
+            }
+        } else {
+            let xf = x.f.view_of()
+            let of = out.items.slice_mut(0, total)
+            let i: u64 = 0
+            while i + 16 <= total {
+                let v0 = std.simd.f32x8.load_slice(xf, i)
+                let v1 = std.simd.f32x8.load_slice(xf, i + 8)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v0, sigmoid_vec8(v0)), mut of, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v1, sigmoid_vec8(v1)), mut of, i + 8)
+                i += 16
+            }
+            while i + 8 <= total {
+                let v = std.simd.f32x8.load_slice(xf, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(v, sigmoid_vec8(v)), mut of, i)
+                i += 8
+            }
+            while i < total {
+                let v = xf[i]
+                of[i] = v / (1.0f32 + std.f32.exp(-v))
+                i += 1
+            }
+        }
+        return [maybe_mask(Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }, n, consts, slots, threads)?]
+    }
+    if op == "Sigmoid" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let total = x.f.len()
+        let out = Vec.filled(total, 0.0f32)
+        if threads > 1 && total >= 32768 {
+            let wk = std.num.min(threads, std.tasks.Tasks.width())
+            let cp = (((total + wk - 1) / wk + 7) / 8) * 8
+            std.tasks.par_for_chunks_mut(mut out, cp) { idx, mut part =>
+                let s0 = idx * cp
+                let cnt = part.len()
+                let i: u64 = 0
+                while i + 8 <= cnt {
+                    std.simd.f32x8.store_slice(sigmoid_vec8(std.simd.f32x8.load_slice(x.f, s0 + i)), mut part, i)
+                    i += 8
+                }
+                while i < cnt { part[i] = 1.0f32 / (1.0f32 + std.f32.exp(-x.f[s0 + i])); i += 1 }
+            }
+        } else {
+            let xf = x.f.view_of()
+            let of = out.items.slice_mut(0, total)
+            let i: u64 = 0
+            while i + 8 <= total {
+                std.simd.f32x8.store_slice(sigmoid_vec8(std.simd.f32x8.load_slice(xf, i)), mut of, i)
+                i += 8
+            }
+            while i < total { of[i] = 1.0f32 / (1.0f32 + std.f32.exp(-xf[i])); i += 1 }
+        }
+        return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+    }
+    if op == "Softplus" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let total = x.f.len()
+        let out = Vec.filled(total, 0.0f32)
+        if threads > 1 && total >= 32768 {
+            let wk = std.num.min(threads, std.tasks.Tasks.width())
+            let cp = (((total + wk - 1) / wk + 7) / 8) * 8
+            std.tasks.par_for_chunks_mut(mut out, cp) { idx, mut part =>
+                let s0 = idx * cp
+                let cnt = part.len()
+                let i: u64 = 0
+                while i + 8 <= cnt {
+                    std.simd.f32x8.store_slice(softplus_vec8(std.simd.f32x8.load_slice(x.f, s0 + i)), mut part, i)
+                    i += 8
+                }
+                while i < cnt {
+                    let v = x.f[s0 + i]
+                    part[i] = if v > 20.0f32 { v } else { std.f32.log1p(std.f32.exp(v)) }
+                    i += 1
+                }
+            }
+        } else {
+            let xf = x.f.view_of()
+            let of = out.items.slice_mut(0, total)
+            let i: u64 = 0
+            while i + 8 <= total {
+                std.simd.f32x8.store_slice(softplus_vec8(std.simd.f32x8.load_slice(xf, i)), mut of, i)
+                i += 8
+            }
+            while i < total {
+                let v = xf[i]
+                of[i] = if v > 20.0f32 { v } else { std.f32.log1p(std.f32.exp(v)) }
+                i += 1
+            }
+        }
+        return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+    }
+    if op == "Erf" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let total = x.f.len()
+        let out = Vec.filled(total, 0.0f32)
+        if threads > 1 && total >= 32768 {
+            let wk = std.num.min(threads, std.tasks.Tasks.width())
+            let cp = (((total + wk - 1) / wk + 7) / 8) * 8
+            std.tasks.par_for_chunks_mut(mut out, cp) { idx, mut part =>
+                let s0 = idx * cp
+                let cnt = part.len()
+                let i: u64 = 0
+                while i + 8 <= cnt {
+                    std.simd.f32x8.store_slice(erf_vec8(std.simd.f32x8.load_slice(x.f, s0 + i)), mut part, i)
+                    i += 8
+                }
+                while i < cnt { part[i] = std.f32.erf(x.f[s0 + i]); i += 1 }
+            }
+        } else {
+            let xf = x.f.view_of()
+            let of = out.items.slice_mut(0, total)
+            let i: u64 = 0
+            while i + 8 <= total {
+                std.simd.f32x8.store_slice(erf_vec8(std.simd.f32x8.load_slice(xf, i)), mut of, i)
+                i += 8
+            }
+            while i < total { of[i] = std.f32.erf(xf[i]); i += 1 }
+        }
+        return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+    }
+    if op == "Sqrt" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let total = x.f.len()
+        let out = Vec.filled(total, 0.0f32)
+        let xf = x.f.view_of()
+        let of = out.items.slice_mut(0, total)
+        let i: u64 = 0
+        while i + 8 <= total {
+            std.simd.f32x8.store_slice(std.simd.f32x8.sqrt(std.simd.f32x8.load_slice(xf, i)), mut of, i)
+            i += 8
+        }
+        while i < total { of[i] = std.f32.sqrt(xf[i]); i += 1 }
+        return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+    }
+    if op == "Abs" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        if x.dtype is .Float32 {
+            let out = Vec.with_capacity<f32>(x.f.len())
+            for v in x.f { out.push(std.f32.abs(v)) }
+            return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+        }
+        let out = Vec.with_capacity<i64>(x.i.len())
+        for v in x.i { out.push(if v < 0 { -v } else { v }) }
+        return [Tensor { dtype: .Int64, dims: x.dims.clone(), f: [], i: out }]
+    }
+    if op == "Sin" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let out = Vec.with_capacity<f32>(x.f.len())
+        for v in x.f { out.push(std.f32.sin(v)) }
+        return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+    }
+    if op == "Cos" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        let out = Vec.with_capacity<f32>(x.f.len())
+        for v in x.f { out.push(std.f32.cos(v)) }
+        return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+    }
+    if op == "Clip" {
+        let x = get_in(consts, slots, n.inputs[0])?
+        if x.dtype is .Float32 {
+            let lo = if has_in(n, 1) { get_in(consts, slots, n.inputs[1])?.f[0] } else { -3.4028234e38f32 }
+            let hi = if has_in(n, 2) { get_in(consts, slots, n.inputs[2])?.f[0] } else { 3.4028234e38f32 }
+            let out = Vec.with_capacity<f32>(x.f.len())
+            for v in x.f {
+                let c = if v < lo { lo } else if v > hi { hi } else { v }
+                out.push(c)
+            }
+            return [Tensor { dtype: .Float32, dims: x.dims.clone(), f: out, i: [] }]
+        }
+        let lo = if has_in(n, 1) { get_in(consts, slots, n.inputs[1])?.i[0] } else { -9223372036854775807i64 }
+        let hi = if has_in(n, 2) { get_in(consts, slots, n.inputs[2])?.i[0] } else { 9223372036854775807i64 }
+        let out = Vec.with_capacity<i64>(x.i.len())
+        for v in x.i { out.push(std.num.clamp(v, lo, hi)) }
+        return [Tensor { dtype: .Int64, dims: x.dims.clone(), f: [], i: out }]
+    }
+
+    fail err("unsupported ONNX operator '$op'")
+}

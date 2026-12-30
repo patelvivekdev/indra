@@ -1,0 +1,8 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "pkg/onnx"
+        "pkg/indra"
+        "app/indra-tiny"
+    ]
+}
